@@ -14,15 +14,16 @@
 //! second at most), so nothing else may happen here: UI Automation runs on
 //! the recorder's worker thread.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 
 use serde_json::json;
 use windows::core::{Interface, BSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
@@ -33,7 +34,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    GetCurrentProcess, GetCurrentThreadId, GetProcessTimes, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
@@ -68,7 +69,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::event::{Button, KeyData, Modifiers, Origin, RawInput, RawKind, WindowRef};
 use crate::keys;
-use crate::platform::{InputHandle, InputSink, Platform, TreeSnapshot, WindowInfo};
+use crate::platform::{Display, InputHandle, InputSink, Platform, TreeSnapshot, WindowInfo};
 use crate::tree::{self, Node};
 
 /// `dwExtraInfo` on the mouse input the driver sends with `SendInput`
@@ -151,20 +152,30 @@ static LAST_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
 /// The last `GetLastInputInfo` time already reported as missed.
 static LAST_REPORTED_MISS: AtomicU32 = AtomicU32::new(0);
 
-fn send(input: RawInput) {
-    // Uncontended except for the moment the listener starts or stops.
+/// Build and hand off one input under a single short lock. The lock is
+/// only contended for the moment the listener starts or stops.
+fn emit(build: impl FnOnce(u64) -> RawInput) {
     if let Ok(guard) = SINK.lock() {
         if let Some(sink) = guard.as_ref() {
-            sink.send(input);
+            sink.send(build(sink.now_us()));
         }
     }
 }
 
-fn now_us() -> u64 {
-    SINK.lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(InputSink::now_us))
-        .unwrap_or(0)
+/// How long the hook callbacks take, excluding passing the input on.
+static HOOK_CALLS: AtomicU64 = AtomicU64::new(0);
+static HOOK_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+static HOOK_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static HOOK_OVER_1MS: AtomicU64 = AtomicU64::new(0);
+
+fn time_hook(started: std::time::Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
+    HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    HOOK_TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
+    HOOK_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+    if ns > 1_000_000 {
+        HOOK_OVER_1MS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn owner(hwnd: HWND) -> Option<WindowRef> {
@@ -240,25 +251,32 @@ fn modifiers_now() -> Modifiers {
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let started = std::time::Instant::now();
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if let Some(kind) = mouse_kind(wparam.0 as u32, info.mouseData) {
             LAST_HOOK_TICK.store(info.time, Ordering::Relaxed);
-            send(RawInput {
-                t_us: now_us(),
+            // No window lookup here: `WindowFromPoint` can wait on the app
+            // under the pointer, and the whole desktop's mouse waits with
+            // it. The grouping thread fills in the window for presses and
+            // wheel turns; moves need none.
+            emit(|t_us| RawInput {
+                t_us,
                 os_time_ms: info.time,
                 kind,
                 x: info.pt.x,
                 y: info.pt.y,
                 origin: origin(info.flags & LLMHF_INJECTED != 0, info.dwExtraInfo),
-                window: owner(mouse_target(kind, info.pt)),
+                window: None,
             });
         }
+        time_hook(started);
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let started = std::time::Instant::now();
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let down = match wparam.0 as u32 {
@@ -268,6 +286,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         };
         if let Some(down) = down {
             LAST_HOOK_TICK.store(info.time, Ordering::Relaxed);
+            // These read state Windows keeps locally; none waits on an app.
             let foreground = unsafe { GetForegroundWindow() };
             let thread = unsafe { GetWindowThreadProcessId(foreground, None) };
             let data = KeyData {
@@ -278,8 +297,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 caps_lock: unsafe { GetKeyState(i32::from(keys::VK_CAPITAL)) } & 1 != 0,
                 layout: unsafe { GetKeyboardLayout(thread) }.0 as u64,
             };
-            send(RawInput {
-                t_us: now_us(),
+            let window = owner(foreground);
+            emit(|t_us| RawInput {
+                t_us,
                 os_time_ms: info.time,
                 kind: if down {
                     RawKind::KeyDown(data)
@@ -289,9 +309,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 x: 0,
                 y: 0,
                 origin: origin(info.flags.contains(LLKHF_INJECTED), info.dwExtraInfo),
-                window: owner(foreground),
+                window,
             });
         }
+        time_hook(started);
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
@@ -755,6 +776,47 @@ unsafe extern "system" fn monitor_proc(
     true.into()
 }
 
+// ── Displays ──
+
+/// Every monitor attached to the desktop, by DXGI adapter and output index,
+/// as ffmpeg's `d3d11va` device and `ddagrab` count them.
+fn displays() -> Vec<Display> {
+    let mut found = Vec::new();
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return found;
+    };
+    for adapter_index in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_index) }) else {
+            break;
+        };
+        for output_index in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let r = desc.DesktopCoordinates;
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let primary = unsafe { GetMonitorInfoW(desc.Monitor, &mut info) }.as_bool()
+                && info.dwFlags & 1 != 0;
+            found.push(Display {
+                adapter: adapter_index,
+                output: output_index,
+                rect: [r.left, r.top, r.right - r.left, r.bottom - r.top],
+                primary,
+            });
+        }
+    }
+    found
+}
+
 // ── Platform ─────────────────────────────────────────────────────────────
 
 pub struct WindowsPlatform;
@@ -860,6 +922,47 @@ impl Platform for WindowsPlatform {
         } else {
             None
         }
+    }
+
+    fn resolve_window(&self, input: &mut RawInput) {
+        input.window = owner(mouse_target(
+            input.kind,
+            POINT {
+                x: input.x,
+                y: input.y,
+            },
+        ));
+    }
+
+    fn listener_stats(&self) -> Option<serde_json::Value> {
+        let calls = HOOK_CALLS.load(Ordering::Relaxed);
+        Some(json!({
+            "callbacks": calls,
+            "mean_us": HOOK_TOTAL_NS.load(Ordering::Relaxed) as f64 / calls.max(1) as f64 / 1000.0,
+            "max_us": HOOK_MAX_NS.load(Ordering::Relaxed) as f64 / 1000.0,
+            "over_1ms": HOOK_OVER_1MS.load(Ordering::Relaxed),
+        }))
+    }
+
+    fn displays(&self) -> Vec<Display> {
+        displays()
+    }
+
+    fn process_cpu_seconds(&self, pid: u32) -> Option<f64> {
+        let process = OwnedHandle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?,
+        );
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) }
+            .ok()?;
+        let ticks =
+            |t: FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) as f64;
+        Some((ticks(kernel) + ticks(user)) / 1e7)
     }
 
     fn init_worker_thread(&self) {

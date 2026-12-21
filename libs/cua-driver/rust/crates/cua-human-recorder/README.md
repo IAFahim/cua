@@ -36,7 +36,9 @@ $rec = "target\release\cua-human-recorder.exe"
 ```
 
 Options: `--keep-text` (off by default), `--include-injected`, `--no-video`,
-`--no-trees`, `--no-elements`, `--fps 30`, `--segment-secs 60`, `--move-hz 30`.
+`--no-trees`, `--no-elements`, `--capture auto|gdi|dda`,
+`--encoder auto|x264|nvenc|amf|qsv`, `--fps 30`, `--segment-secs 60`,
+`--crf 23`, `--keyframe-secs 10`, `--move-hz 30`.
 Needs `ffmpeg` on PATH for video (`winget install Gyan.FFmpeg`).
 
 Run it in the signed-in desktop session you want to record. Run it as
@@ -54,7 +56,10 @@ ffmpeg segment muxer (clock, finished pieces) ┘
 ```
 
 - The hook callback reads a few cheap values, pushes onto a bounded queue
-  and returns. Windows silently removes a low-level hook that stalls, so
+  and returns. It never asks which window is under the pointer
+  (`WindowFromPoint` can wait on a busy app, and every mouse on the desktop
+  waits with it); the grouping thread does that for presses and wheel
+  turns. The summary reports how long the callbacks took. Windows silently removes a low-level hook that stalls, so
   UI Automation never runs there. If the OS saw input the hooks did not
   (`GetLastInputInfo`), the hooks are reinstalled and a `listener_lost` gap
   is stored.
@@ -63,11 +68,19 @@ ffmpeg segment muxer (clock, finished pieces) ┘
   window. The tree is the window's control view, read with UI Automation
   caching (one request where the app allows it), bounded to 5000 nodes,
   depth 25 and two seconds. Identical trees are stored once (SHA-256, zstd).
-- Video: ffmpeg's segment muxer writes `video/session_N/seg_00000.mp4` ...
-  and lists each finished piece. The video's start is ffmpeg's own first
+- Video: by default Desktop Duplication (`ddagrab`), one ffmpeg per
+  monitor, converted to NV12 on the GPU and encoded with the first GPU
+  encoder that works (NVENC, AMF, Quick Sync), else x264. This avoids the
+  whole-desktop GDI copy (`gdigrab`) that stalls the compositor; `gdigrab`
+  stays as the fallback (`--capture gdi`). ffmpeg's segment muxer writes
+  `video/session_N/stream_M/seg_00000.mp4` ... and lists each finished
+  piece. The video's start is ffmpeg's own first
   frame stamp (`gdigrab` and `x11grab` stamp frames with wall-clock time), not
   the launch time, which is what the ~1.5 s offset in trycua/cua#6210 comes
-  from. The `action_video` view gives each action's piece and offset.
+  from. Desktop Duplication stamps from zero, so its graph restamps each
+  frame with the wall clock right after the grab (`setpts=RTCTIME`). The
+  `action_video` view gives each action's monitor stream, piece, offset and
+  position in the frame.
 
 ## Privacy
 
@@ -86,7 +99,8 @@ ffmpeg segment muxer (clock, finished pieces) ┘
 `focus_checks`, `windows`, `gaps`, `video`, `video_segments`, view
 `action_video`. Times are microseconds since `sessions.anchor_wall_us`.
 Gap kinds: `input_dropped`, `lookups_skipped`, `listener_lost`,
-`elevated_window`, `no_foreground_window`.
+`elevated_window`, `no_foreground_window` (only when no window is in front
+for over a second: every switch between apps has a brief moment with none).
 
 ## Tested
 

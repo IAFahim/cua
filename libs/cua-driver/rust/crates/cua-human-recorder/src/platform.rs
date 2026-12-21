@@ -62,6 +62,18 @@ pub struct WindowInfo {
     pub rect: Option<[i32; 4]>,
 }
 
+/// One monitor as Desktop Duplication sees it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Display {
+    /// DXGI adapter index (ffmpeg `d3d11va=name:N`).
+    pub adapter: u32,
+    /// Output index on that adapter (`ddagrab=output_idx=N`).
+    pub output: u32,
+    /// `[x, y, width, height]` on the virtual desktop, physical pixels.
+    pub rect: [i32; 4],
+    pub primary: bool,
+}
+
 pub struct TreeSnapshot {
     pub json: String,
     pub complete: bool,
@@ -92,6 +104,22 @@ pub trait Platform: Send + Sync + 'static {
     /// The default never reports one.
     fn input_missed_since_last_check(&self, _last_hook_us: Option<u64>) -> bool {
         false
+    }
+    /// Fill in the window a mouse input went to. Called on the grouping
+    /// thread for presses, releases and wheel turns, so the listener never
+    /// waits on a window lookup.
+    fn resolve_window(&self, _input: &mut RawInput) {}
+    /// How long the listener's callbacks took, as JSON.
+    fn listener_stats(&self) -> Option<serde_json::Value> {
+        None
+    }
+    /// Monitors that Desktop Duplication can grab, one video each.
+    fn displays(&self) -> Vec<Display> {
+        Vec::new()
+    }
+    /// CPU seconds a process has used so far.
+    fn process_cpu_seconds(&self, _pid: u32) -> Option<f64> {
+        None
     }
     /// Reinstall the listener after it was lost.
     fn restart_input(&self, sink: InputSink) -> anyhow::Result<Box<dyn InputHandle>> {

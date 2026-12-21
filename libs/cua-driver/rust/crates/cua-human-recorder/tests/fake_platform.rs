@@ -168,15 +168,16 @@ fn a_short_session_lands_in_sqlite_with_gaps_and_no_typed_keys() {
             (300, RawKind::MouseDown(Button::Left)),
             (30, RawKind::MouseUp(Button::Left)),
         ],
-        foreground: Mutex::new(vec![
-            info(false),
-            info(false),
-            None,
-            None,
-            info(true),
-            info(true),
-            info(false),
-        ]),
+        // A 40 ms moment with no window (an app switch) is not a gap; 1.2 s is.
+        foreground: Mutex::new(
+            [
+                vec![info(false), None, info(false)],
+                vec![None; 30],
+                vec![info(true); 3],
+                vec![info(false)],
+            ]
+            .concat(),
+        ),
         tree_calls: AtomicUsize::new(0),
     });
     let dir = tempfile::tempdir().unwrap();
@@ -185,7 +186,7 @@ fn a_short_session_lands_in_sqlite_with_gaps_and_no_typed_keys() {
     opts.input_queue = 4;
     opts.foreground_poll_ms = 40;
     let recorder = Recorder::start(Arc::new(Fake(script.clone())), opts).unwrap();
-    std::thread::sleep(Duration::from_millis(1200));
+    std::thread::sleep(Duration::from_millis(2200));
     let summary = recorder.stop("test").unwrap();
 
     assert_eq!(summary.clicks, 2, "{summary:?}");
@@ -293,13 +294,13 @@ fn video_pieces_are_listed_while_recording() {
     opts.video = Some(cua_human_recorder::recorder::VideoOptions {
         fps: 10,
         segment_secs: 1,
-        crf: 23,
-        keyframe_secs: 10,
-        input_override: Some(
+        encoder: Some(cua_human_recorder::video::Encoder::X264),
+        source_override: Some(cua_human_recorder::video::Source::Input(
             ["-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10"]
                 .map(str::to_owned)
                 .to_vec(),
-        ),
+        )),
+        ..Default::default()
     });
     let recorder = Recorder::start(Arc::new(Fake(script)), opts).unwrap();
     assert!(recorder.video_error().is_none());
@@ -310,7 +311,7 @@ fn video_pieces_are_listed_while_recording() {
     let conn = Connection::open(dir.path().join("recording.sqlite")).unwrap();
     let (file, source): (String, String) = conn
         .query_row(
-            "SELECT g.file, v.start_source FROM video_segments g JOIN video v USING(session_id) ORDER BY idx LIMIT 1",
+            "SELECT g.file, v.start_source FROM video_segments g JOIN video v USING(session_id, stream) ORDER BY idx LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -318,4 +319,49 @@ fn video_pieces_are_listed_while_recording() {
     assert!(dir.path().join(&file).is_file(), "{file}");
     // lavfi stamps frames from zero, so the clock falls back to the launch.
     assert_eq!(source, "ffmpeg_launch");
+}
+
+#[test]
+fn a_filter_graph_source_is_restamped_with_the_wall_clock() {
+    if cua_driver_core::video_ffmpeg::find_ffmpeg().is_none() {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let script = Arc::new(Script {
+        burst: vec![],
+        paced: vec![],
+        foreground: Mutex::new(vec![info(false)]),
+        tree_calls: AtomicUsize::new(0),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = RecorderOptions::new(dir.path());
+    opts.video = Some(cua_human_recorder::recorder::VideoOptions {
+        fps: 10,
+        segment_secs: 1,
+        encoder: Some(cua_human_recorder::video::Encoder::X264),
+        // The same graph shape as Desktop Duplication, from a test source
+        // that stamps frames from zero.
+        source_override: Some(cua_human_recorder::video::Source::Graph(
+            "testsrc=size=160x120:rate=10,realtime".into(),
+        )),
+        ..Default::default()
+    });
+    let before = cua_human_recorder::video::wall_us();
+    let recorder = Recorder::start(Arc::new(Fake(script)), opts).unwrap();
+    std::thread::sleep(Duration::from_millis(2600));
+    let summary = recorder.stop("test").unwrap();
+    assert!(summary.video_error.is_none(), "{summary:?}");
+    assert!(summary.video_segments >= 2, "{summary:?}");
+    let conn = Connection::open(dir.path().join("recording.sqlite")).unwrap();
+    let (start, source): (i64, String) = conn
+        .query_row("SELECT start_wall_us, start_source FROM video", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(source, "ffmpeg_first_frame_rtctime");
+    let after_launch_ms = (start - before as i64) / 1000;
+    assert!(
+        (0..3000).contains(&after_launch_ms),
+        "first frame {after_launch_ms} ms after start"
+    );
 }

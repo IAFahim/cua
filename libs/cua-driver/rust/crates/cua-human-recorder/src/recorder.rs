@@ -27,16 +27,28 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use crate::event::{KeyData, RawInput};
 use crate::group::{CharSource, GroupConfig, Grouper, Lookup, Out};
 use crate::platform::{InputHandle, InputSink, Platform};
 use crate::store::{Record, SessionInfo, Store, TreeJson};
-use crate::video::{wall_us, SegmentedVideo, VideoConfig};
+use crate::video::{wall_us, Encoder, SegmentedVideo, Source, Stream, VideoConfig};
 
 pub const DB_FILE: &str = "recording.sqlite";
 pub const STOP_FILE: &str = "STOP";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capture {
+    /// Desktop Duplication when ffmpeg and the PC support it, else GDI.
+    Auto,
+    /// GDI copy of the whole desktop (`gdigrab`), one video.
+    Gdi,
+    /// Desktop Duplication (`ddagrab`), one video per monitor.
+    Dda,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VideoOptions {
@@ -44,8 +56,26 @@ pub struct VideoOptions {
     pub segment_secs: u32,
     pub crf: u32,
     pub keyframe_secs: u32,
+    pub capture: Capture,
+    /// `None` picks the first GPU encoder that works, else x264.
+    pub encoder: Option<Encoder>,
+    /// Replaces the planned streams with this one source (tests).
     #[serde(skip)]
-    pub input_override: Option<Vec<String>>,
+    pub source_override: Option<Source>,
+}
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        Self {
+            fps: 30,
+            segment_secs: 60,
+            crf: 23,
+            keyframe_secs: 10,
+            capture: Capture::Auto,
+            encoder: None,
+            source_override: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,13 +100,7 @@ impl RecorderOptions {
             group: GroupConfig::default(),
             keep_text: false,
             include_injected: false,
-            video: Some(VideoOptions {
-                fps: 30,
-                segment_secs: 60,
-                crf: 23,
-                keyframe_secs: 10,
-                input_override: None,
-            }),
+            video: Some(VideoOptions::default()),
             element_lookups: true,
             trees: true,
             input_queue: 65_536,
@@ -125,6 +149,12 @@ pub struct Summary {
     pub dropped_inputs: u64,
     pub skipped_lookups: u64,
     pub video_error: Option<String>,
+    /// Each video stream: what it grabs, its encoder, clock and pieces.
+    pub video: Vec<serde_json::Value>,
+    /// CPU seconds used by the recorder and by each ffmpeg.
+    pub cpu_seconds: Option<serde_json::Value>,
+    /// How long the input callbacks took.
+    pub listener: Option<serde_json::Value>,
     /// Monitors and DPI as the recorder saw them, to compare with the video.
     pub screen: Option<serde_json::Value>,
 }
@@ -141,7 +171,7 @@ pub struct Recorder {
     worker: Option<JoinHandle<()>>,
     watcher: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<Result<()>>>,
-    video: Option<SegmentedVideo>,
+    video: Vec<SegmentedVideo>,
     video_error: Option<String>,
     dropped: Arc<AtomicU64>,
     skipped: Arc<AtomicU64>,
@@ -236,32 +266,9 @@ impl Recorder {
                 .spawn(move || run_watcher(platform, records, stop, anchor, poll))?
         };
 
-        let mut video_error = None;
-        let video = match &opts.video {
-            None => None,
-            Some(v) => {
-                let dir_name = format!("video/session_{session_id}");
-                let cfg = VideoConfig {
-                    dir: opts.out_dir.join(&dir_name),
-                    fps: v.fps,
-                    segment_secs: v.segment_secs,
-                    crf: v.crf,
-                    keyframe_secs: v.keyframe_secs,
-                    input_override: v.input_override.clone(),
-                    file_prefix: format!("{dir_name}/"),
-                };
-                match SegmentedVideo::start(&cfg, records.clone()) {
-                    Ok(video) => Some(video),
-                    Err(error) => {
-                        // Input and accessibility still record without video.
-                        let message = format!("{error:#}");
-                        tracing::error!("video did not start: {message}");
-                        let _ = records.send(Record::VideoError(message.clone()));
-                        video_error = Some(message);
-                        None
-                    }
-                }
-            }
+        let (video, video_error) = match &opts.video {
+            None => (Vec::new(), None),
+            Some(v) => start_video(&platform, v, &opts.out_dir, session_id, &records),
         };
 
         Ok(Self {
@@ -317,10 +324,36 @@ impl Recorder {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        if let Some(video) = self.video.take() {
+        let mut cpu = serde_json::Map::new();
+        cpu.insert(
+            "recorder".into(),
+            self.platform.process_cpu_seconds(std::process::id()).into(),
+        );
+        for (i, video) in self.video.iter().enumerate() {
+            cpu.insert(
+                format!("ffmpeg_{i}"),
+                self.platform.process_cpu_seconds(video.pid()).into(),
+            );
+        }
+        let cpu = serde_json::Value::Object(cpu);
+        let _ = self.records.send(Record::Stat {
+            key: "cpu_seconds".into(),
+            json: cpu.to_string(),
+        });
+        let listener = self.platform.listener_stats();
+        if let Some(stats) = &listener {
+            let _ = self.records.send(Record::Stat {
+                key: "listener".into(),
+                json: stats.to_string(),
+            });
+        }
+        for video in std::mem::take(&mut self.video) {
             if let Err(error) = video.stop() {
                 let message = format!("{error:#}");
-                let _ = self.records.send(Record::VideoError(message.clone()));
+                let _ = self.records.send(Record::VideoError {
+                    stream: None,
+                    error: message.clone(),
+                });
                 self.video_error = Some(message);
             }
         }
@@ -342,6 +375,8 @@ impl Recorder {
         summary.dropped_inputs = self.dropped.load(Ordering::Relaxed);
         summary.skipped_lookups = self.skipped.load(Ordering::Relaxed);
         summary.video_error = self.video_error.take();
+        summary.cpu_seconds = Some(cpu);
+        summary.listener = listener;
         Ok(summary)
     }
 }
@@ -357,6 +392,27 @@ pub fn summarize(db: &Path, session_id: i64) -> Result<Summary> {
             |row| row.get(0),
         )?)
     };
+    let video: Vec<serde_json::Value> = conn
+        .prepare(
+            "SELECT v.stream, v.capture, v.encoder, v.x, v.y, v.width, v.height, v.start_source, v.error,
+                    (SELECT count(*) FROM video_segments g WHERE g.session_id = v.session_id AND g.stream = v.stream),
+                    (SELECT max(end_s) FROM video_segments g WHERE g.session_id = v.session_id AND g.stream = v.stream)
+             FROM video v WHERE v.session_id = ?1 ORDER BY v.stream",
+        )?
+        .query_map([session_id], |row| {
+            Ok(serde_json::json!({
+                "stream": row.get::<_, i64>(0)?,
+                "capture": row.get::<_, String>(1)?,
+                "encoder": row.get::<_, String>(2)?,
+                "rect": [row.get::<_, Option<i64>>(3)?, row.get::<_, Option<i64>>(4)?,
+                         row.get::<_, Option<i64>>(5)?, row.get::<_, Option<i64>>(6)?],
+                "clock": row.get::<_, Option<String>>(7)?,
+                "error": row.get::<_, Option<String>>(8)?,
+                "pieces": row.get::<_, i64>(9)?,
+                "seconds": row.get::<_, Option<f64>>(10)?,
+            }))
+        })?
+        .collect::<Result<_, _>>()?;
     let gap_list: Vec<serde_json::Value> = conn
             .prepare(
                 "SELECT kind, t_start_us, t_end_us, detail FROM gaps WHERE session_id = ?1 ORDER BY t_start_us",
@@ -388,7 +444,16 @@ pub fn summarize(db: &Path, session_id: i64) -> Result<Summary> {
         )?,
         gaps: count("SELECT count(*) FROM gaps WHERE session_id = ?1")?,
         gap_list,
+        video,
         video_segments: count("SELECT count(*) FROM video_segments WHERE session_id = ?1")?,
+        video_error: conn
+            .query_row(
+                "SELECT json FROM stats WHERE session_id = ?1 AND key = 'video_error'",
+                [session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|j| serde_json::from_str(&j).ok()),
         screen: conn
             .query_row("SELECT screen_json FROM sessions WHERE id = ?1", [session_id], |row| {
                 row.get::<_, Option<String>>(0)
@@ -467,6 +532,17 @@ fn run_grouping(ctx: GroupingContext, mut grouper: Grouper, raw_rx: Receiver<Raw
                     seen_dropped = dropped;
                 }
                 last_input_us = Some(raw.t_us);
+                let mut raw = raw;
+                if raw.window.is_none()
+                    && matches!(
+                        raw.kind,
+                        crate::event::RawKind::MouseDown(_)
+                            | crate::event::RawKind::MouseUp(_)
+                            | crate::event::RawKind::Wheel { .. }
+                    )
+                {
+                    ctx.platform.resolve_window(&mut raw);
+                }
                 handle(grouper.push(raw), &ctx);
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -574,6 +650,10 @@ fn run_worker(
     }
 }
 
+/// A moment with no foreground window happens on every switch between apps;
+/// only a longer one (lock screen, UAC, Ctrl+Alt+Del) is a gap.
+const NO_FOREGROUND_GRACE_US: u64 = 1_000_000;
+
 fn run_watcher(
     platform: Arc<dyn Platform>,
     records: Sender<Record>,
@@ -584,12 +664,37 @@ fn run_watcher(
     let self_elevated = platform.self_elevated();
     let mut last: Option<Option<(u64, Option<String>)>> = None;
     let mut elevated_gap = false;
+    let mut none_since: Option<u64> = None;
     let mut none_gap = false;
     while !stop.load(Ordering::Acquire) {
         let info = platform.foreground();
+        let t = now_us(anchor);
+        match (&info, none_since) {
+            (None, None) => none_since = Some(t),
+            (None, Some(since))
+                if !none_gap && t.saturating_sub(since) >= NO_FOREGROUND_GRACE_US =>
+            {
+                let _ = records.send(Record::GapStart {
+                    kind: "no_foreground_window".into(),
+                    t_us: since,
+                    detail: Some("secure desktop, lock screen or desktop switch".into()),
+                });
+                none_gap = true;
+            }
+            (Some(_), Some(_)) => {
+                if none_gap {
+                    let _ = records.send(Record::GapEnd {
+                        kind: "no_foreground_window".into(),
+                        t_us: t,
+                    });
+                }
+                none_since = None;
+                none_gap = false;
+            }
+            _ => {}
+        }
         let key = info.as_ref().map(|i| (i.window.hwnd, i.title.clone()));
         if last.as_ref() != Some(&key) {
-            let t = now_us(anchor);
             let elevated = info.as_ref().and_then(|i| i.elevated) == Some(true) && !self_elevated;
             if elevated != elevated_gap {
                 let _ = records.send(if elevated {
@@ -606,25 +711,145 @@ fn run_watcher(
                 });
                 elevated_gap = elevated;
             }
-            let none = info.is_none();
-            if none != none_gap {
-                let _ = records.send(if none {
-                    Record::GapStart {
-                        kind: "no_foreground_window".into(),
-                        t_us: t,
-                        detail: Some("secure desktop, lock screen or desktop switch".into()),
-                    }
-                } else {
-                    Record::GapEnd {
-                        kind: "no_foreground_window".into(),
-                        t_us: t,
-                    }
-                });
-                none_gap = none;
-            }
             let _ = records.send(Record::Window { t_us: t, info });
             last = Some(key);
         }
         std::thread::sleep(poll);
+    }
+}
+
+/// Plan the video streams and start one ffmpeg for each. Desktop
+/// Duplication falls back to one GDI video when any monitor fails to start.
+fn start_video(
+    platform: &Arc<dyn Platform>,
+    v: &VideoOptions,
+    out_dir: &Path,
+    session_id: i64,
+    records: &Sender<Record>,
+) -> (Vec<SegmentedVideo>, Option<String>) {
+    let ffmpeg = crate::video::find_ffmpeg();
+    let encoder = v.encoder.unwrap_or_else(|| {
+        ffmpeg
+            .as_deref()
+            .map(crate::video::pick_encoder)
+            .unwrap_or(Encoder::X264)
+    });
+    let displays = platform.displays();
+    let bounds = (!displays.is_empty()).then(|| {
+        let x0 = displays.iter().map(|d| d.rect[0]).min().unwrap_or(0);
+        let y0 = displays.iter().map(|d| d.rect[1]).min().unwrap_or(0);
+        let x1 = displays
+            .iter()
+            .map(|d| d.rect[0] + d.rect[2])
+            .max()
+            .unwrap_or(0);
+        let y1 = displays
+            .iter()
+            .map(|d| d.rect[1] + d.rect[3])
+            .max()
+            .unwrap_or(0);
+        [x0, y0, x1 - x0, y1 - y0]
+    });
+    let desktop = |index: u32| Stream {
+        index,
+        source: Source::Desktop,
+        rect: bounds,
+        primary: true,
+    };
+    let use_dda = v.source_override.is_none()
+        && cfg!(target_os = "windows")
+        && !displays.is_empty()
+        && match v.capture {
+            Capture::Gdi => false,
+            Capture::Dda => true,
+            Capture::Auto => ffmpeg
+                .as_deref()
+                .is_some_and(|f| crate::video::has_filter(f, "ddagrab")),
+        };
+    let plan: Vec<Stream> = if let Some(source) = &v.source_override {
+        vec![Stream {
+            index: 0,
+            source: source.clone(),
+            rect: None,
+            primary: true,
+        }]
+    } else if use_dda {
+        let gpu_convert = ffmpeg
+            .as_deref()
+            .is_some_and(|f| crate::video::has_filter(f, "scale_d3d11"));
+        displays
+            .iter()
+            .enumerate()
+            .map(|(i, d)| Stream {
+                index: i as u32,
+                source: Source::Ddagrab {
+                    adapter: d.adapter,
+                    output: d.output,
+                    gpu_convert,
+                },
+                rect: Some(d.rect),
+                primary: d.primary,
+            })
+            .collect()
+    } else {
+        vec![desktop(0)]
+    };
+
+    let config = |stream: Stream, encoder: Encoder| {
+        let dir_name = format!("video/session_{session_id}/stream_{}", stream.index);
+        VideoConfig {
+            dir: out_dir.join(&dir_name),
+            stream,
+            encoder,
+            fps: v.fps,
+            segment_secs: v.segment_secs,
+            crf: v.crf,
+            keyframe_secs: v.keyframe_secs,
+            file_prefix: format!("{dir_name}/"),
+        }
+    };
+    let mut started = Vec::new();
+    let mut failure = None;
+    for stream in plan {
+        let index = stream.index;
+        match SegmentedVideo::start(&config(stream, encoder), records.clone()) {
+            Ok(video) => started.push(video),
+            Err(error) => {
+                let message = format!("{error:#}");
+                let _ = records.send(Record::VideoError {
+                    stream: Some(index),
+                    error: message.clone(),
+                });
+                failure = Some(message);
+                break;
+            }
+        }
+    }
+    let Some(failure) = failure else {
+        return (started, None);
+    };
+    for video in started.drain(..) {
+        let _ = video.stop();
+    }
+    if !use_dda {
+        tracing::error!("video did not start: {failure}");
+        let _ = records.send(Record::VideoError {
+            stream: None,
+            error: failure.clone(),
+        });
+        return (Vec::new(), Some(failure));
+    }
+    tracing::warn!("Desktop Duplication did not start, using GDI capture: {failure}");
+    // A fresh stream number, so the failed monitors' rows stay apart.
+    match SegmentedVideo::start(&config(desktop(90), Encoder::X264), records.clone()) {
+        Ok(video) => (vec![video], None),
+        Err(error) => {
+            let message = format!("{error:#}");
+            let _ = records.send(Record::VideoError {
+                stream: None,
+                error: message.clone(),
+            });
+            (Vec::new(), Some(message))
+        }
     }
 }

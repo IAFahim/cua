@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use cua_human_recorder::store::Record;
-use cua_human_recorder::video::{wall_us, SegmentedVideo, VideoConfig};
+use cua_human_recorder::video::{wall_us, Encoder, SegmentedVideo, Source, Stream, VideoConfig};
 
 const W: usize = 160;
 const H: usize = 120;
@@ -89,24 +89,30 @@ fn a_frame_lands_within_a_frame_or_two_of_the_screen_change() {
     let video = SegmentedVideo::start(
         &VideoConfig {
             dir: dir.path().to_path_buf(),
+            stream: Stream {
+                index: 0,
+                source: Source::Input(
+                    [
+                        "-f",
+                        "x11grab",
+                        "-framerate",
+                        "30",
+                        "-draw_mouse",
+                        "0",
+                        "-i",
+                        display.as_str(),
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ),
+                rect: None,
+                primary: true,
+            },
+            encoder: Encoder::X264,
             fps: 30,
             segment_secs: 1,
             crf: 23,
             keyframe_secs: 10,
-            input_override: Some(
-                [
-                    "-f",
-                    "x11grab",
-                    "-framerate",
-                    "30",
-                    "-draw_mouse",
-                    "0",
-                    "-i",
-                    display.as_str(),
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-            ),
             file_prefix: String::new(),
         },
         tx,
@@ -129,6 +135,7 @@ fn a_frame_lands_within_a_frame_or_two_of_the_screen_change() {
             Record::VideoClock {
                 start_wall_us,
                 source,
+                ..
             } => {
                 assert_eq!(source, "ffmpeg_input_start");
                 start = Some(start_wall_us);

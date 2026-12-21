@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use cua_human_recorder::recorder::{Recorder, RecorderOptions, VideoOptions, STOP_FILE};
+use cua_human_recorder::recorder::{Capture, Recorder, RecorderOptions, VideoOptions, STOP_FILE};
+use cua_human_recorder::video::Encoder;
 
 const HELP: &str = "\
 cua-human-recorder: record yourself using your own desktop (Windows)
@@ -30,6 +31,11 @@ RECORD OPTIONS:
   --no-video            Do not record the screen
   --no-trees            Do not save accessibility trees
   --no-elements         Do not look up the control under each click
+  --capture MODE        auto (default): Desktop Duplication, one video per
+                        monitor, when ffmpeg has it; gdi: one GDI video
+                        of the whole desktop; dda: Desktop Duplication
+  --encoder NAME        auto (default: first GPU encoder that works), x264,
+                        nvenc, amf or qsv
   --fps N               Video frames per second (default 30)
   --segment-secs N      Length of each video piece (default 60)
   --crf N               Video quality, lower is sharper and bigger (default 23)
@@ -135,12 +141,26 @@ fn run(argv: Vec<String>) -> Result<()> {
             let segment_secs = args.number("--segment-secs")?.unwrap_or(60u32);
             let crf = args.number("--crf")?.unwrap_or(23u32);
             let keyframe_secs = args.number("--keyframe-secs")?.unwrap_or(10u32);
+            let capture = match args.value("--capture")?.as_deref() {
+                None | Some("auto") => Capture::Auto,
+                Some("gdi" | "gdigrab") => Capture::Gdi,
+                Some("dda" | "ddagrab") => Capture::Dda,
+                Some(other) => bail!("--capture: use auto, gdi or dda, not {other}"),
+            };
+            let encoder = match args.value("--encoder")?.as_deref() {
+                None | Some("auto") => None,
+                Some(name) => Some(Encoder::parse(name).with_context(|| {
+                    format!("--encoder: use auto, x264, nvenc, amf or qsv, not {name}")
+                })?),
+            };
             opts.video = (!no_video).then_some(VideoOptions {
                 fps,
                 segment_secs,
                 crf,
                 keyframe_secs,
-                input_override: None,
+                capture,
+                encoder,
+                source_override: None,
             });
             if let Some(hz) = args.number::<u64>("--move-hz")? {
                 opts.group.move_interval_us = (hz > 0).then(|| 1_000_000 / hz);

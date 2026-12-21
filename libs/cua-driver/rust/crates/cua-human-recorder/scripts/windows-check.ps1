@@ -25,6 +25,10 @@ param(
     [int] $Run = 0,
     [ValidateSet("auto", "human", "status")] [string] $Mode = "auto",
     [int] $Seconds = 45,
+    # Screen capture: auto (Desktop Duplication when available), gdi or dda.
+    [ValidateSet("auto", "gdi", "dda")] [string] $Capture = "auto",
+    # Record twice, with GDI capture and then with -Capture, to compare.
+    [switch] $Compare,
     [string] $Out = "$env:TEMP\cua-recorder-check"
 )
 
@@ -92,16 +96,17 @@ if ($Mode -eq "status") {
     Finish 0
 }
 Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
-$recArgs = @("record", "--out", $Out, "--duration", "$($Seconds)s")
-if ($Mode -eq "auto") { $recArgs += "--include-injected" }
-$log = Join-Path $env:TEMP "cua-recorder-check.log"
-$proc = Start-Process -FilePath $exe -ArgumentList $recArgs -PassThru -NoNewWindow -RedirectStandardOutput "$log.out" -RedirectStandardError $log
-# Hold the handle now, or ExitCode and CPU time read as empty after exit.
-$null = $proc.Handle
-Start-Sleep -Seconds 3
+function RecordOnce($Cap, $Dir) {
+    $recArgs = @("record", "--out", $Dir, "--duration", "$($Seconds)s", "--capture", $Cap)
+    if ($Mode -eq "auto") { $recArgs += "--include-injected" }
+    $log = Join-Path $env:TEMP "cua-recorder-check.log"
+    $proc = Start-Process -FilePath $exe -ArgumentList $recArgs -PassThru -NoNewWindow -RedirectStandardOutput "$log.out" -RedirectStandardError $log
+    # Hold the handle now, or ExitCode and CPU time read as empty after exit.
+    $null = $proc.Handle
+    Start-Sleep -Seconds 3
 
-if ($Mode -eq "auto") {
-    Add-Type @"
+    if ($Mode -eq "auto") {
+        if (-not ("In" -as [type])) { Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class In {
@@ -114,59 +119,87 @@ public static class In {
   public static void Click(int x, int y) { SetCursorPos(x, y); mouse_event(2,0,0,0,UIntPtr.Zero); mouse_event(4,0,0,0,UIntPtr.Zero); }
   public static void Key(byte vk) { keybd_event(vk,0,0,UIntPtr.Zero); keybd_event(vk,0,2,UIntPtr.Zero); }
   public static void Wheel(int d) { mouse_event(0x800,0,0,d,UIntPtr.Zero); }
+  public static void Move(int dx, int dy) { mouse_event(1,dx,dy,0,UIntPtr.Zero); }
+  public static void Drag(int x, int y, int dx, int steps) {
+    SetCursorPos(x, y); mouse_event(2,0,0,0,UIntPtr.Zero);
+    for (int i = 0; i < steps; i++) { mouse_event(1,dx,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(8); }
+    mouse_event(4,0,0,0,UIntPtr.Zero);
+  }
 }
-"@
-    $notepad = Start-Process notepad -PassThru
-    Start-Sleep -Seconds 3
-    $win = Get-Process | Where-Object { $_.MainWindowTitle -match "Notepad|Editor|Bloc" -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-    if ($win) {
-        $r = New-Object In+RECT
-        [In]::GetWindowRect($win.MainWindowHandle, [ref]$r) | Out-Null
-        [In]::SetForegroundWindow($win.MainWindowHandle) | Out-Null
-        $cx = [int](($r.L + $r.R) / 2); $cy = [int](($r.T + $r.B) / 2)
-        Start-Sleep -Milliseconds 500
-        [In]::Click($cx, $cy); Start-Sleep -Milliseconds 700
-        foreach ($vk in 0x48, 0x45, 0x4C, 0x4C, 0x4F) { [In]::Key([byte]$vk); Start-Sleep -Milliseconds 80 }
+"@ }
+        $notepad = Start-Process notepad -PassThru
+        Start-Sleep -Seconds 3
+        $win = Get-Process | Where-Object { $_.MainWindowTitle -match "Notepad|Editor|Bloc" -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+        if ($win) {
+            $r = New-Object In+RECT
+            [In]::GetWindowRect($win.MainWindowHandle, [ref]$r) | Out-Null
+            [In]::SetForegroundWindow($win.MainWindowHandle) | Out-Null
+            $cx = [int](($r.L + $r.R) / 2); $cy = [int](($r.T + $r.B) / 2)
+            Start-Sleep -Milliseconds 500
+            [In]::Click($cx, $cy); Start-Sleep -Milliseconds 700
+            foreach ($vk in 0x48, 0x45, 0x4C, 0x4C, 0x4F) { [In]::Key([byte]$vk); Start-Sleep -Milliseconds 80 }
+            Start-Sleep -Seconds 2
+            [In]::Key(0x0D); Start-Sleep -Milliseconds 500
+            [In]::Wheel(-120); [In]::Wheel(-120); Start-Sleep -Milliseconds 500
+            [In]::Click($cx + 40, $cy + 20); Start-Sleep -Milliseconds 120; [In]::Click($cx + 40, $cy + 20)
+            # Drag the window by its title bar to the right and back, about 2 s
+            # of 125 Hz pointer moves each way, like a person moving a window.
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            [In]::Drag($cx, $r.T + 15, 6, 250); Start-Sleep -Milliseconds 300
+            [In]::Drag($cx + 1500, $r.T + 15, -6, 250)
+            $sw.Stop()
+            Note "- Drove Notepad at ($cx, $cy): click, typed 5 letters, Enter, 2 wheel notches, double click, two window drags of 250 moves ($([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s; 4.0 s if no move was held up)"
+        } else {
+            Note "- Could not find the Notepad window; no input was sent"
+        }
         Start-Sleep -Seconds 2
-        [In]::Key(0x0D); Start-Sleep -Milliseconds 500
-        [In]::Wheel(-120); [In]::Wheel(-120); Start-Sleep -Milliseconds 500
-        [In]::Click($cx + 40, $cy + 20); Start-Sleep -Milliseconds 120; [In]::Click($cx + 40, $cy + 20)
-        Note "- Drove Notepad at ($cx, $cy): click, typed 5 letters, Enter, 2 wheel notches, double click"
+        Get-Process | Where-Object { $_.MainWindowTitle -match "Notepad|Editor|Bloc" } | Stop-Process -Force -ErrorAction SilentlyContinue
     } else {
-        Note "- Could not find the Notepad window; no input was sent"
+        Note "- Waiting $Seconds s for a person to use the PC"
     }
-    Start-Sleep -Seconds 2
-    Get-Process | Where-Object { $_.MainWindowTitle -match "Notepad|Editor|Bloc" } | Stop-Process -Force -ErrorAction SilentlyContinue
+
+    $proc.WaitForExit(($Seconds + 30) * 1000) | Out-Null
+    if (-not $proc.HasExited) { & $exe stop --out $Dir; $proc.WaitForExit(30000) | Out-Null }
+    Note "- Capture: $Cap"
+    Note "- Recorder exit code: $($proc.ExitCode)"
+    Note "- Recorder CPU time: $([Math]::Round($proc.TotalProcessorTime.TotalSeconds, 1)) s over about $Seconds s"
+
+    $summary = Get-Content "$log.out" -Raw -ErrorAction SilentlyContinue
+    Block "summary" $summary
+    Block "recorder log (tail)" ((Get-Content $log -Tail 40 -ErrorAction SilentlyContinue) -join "`n")
+
+    & $exe export --out $Dir | Out-Null
+    $actions = Get-Content "$Dir\export\actions.jsonl" -ErrorAction SilentlyContinue
+    Block "first 25 actions" (($actions | Select-Object -First 25) -join "`n")
+
+    $db = "$Dir\recording.sqlite"
+    $segs = Get-ChildItem "$Dir\video" -Recurse -Filter *.mp4 -ErrorAction SilentlyContinue
+    $size = ($segs | Measure-Object Length -Sum).Sum
+    Note "- Database: $([Math]::Round((Get-Item $db).Length / 1KB)) KB, video: $($segs.Count) pieces, $([Math]::Round($size / 1MB, 1)) MB"
+    if ($segs) {
+        $probe = ($segs | Group-Object DirectoryName | ForEach-Object {
+            $f = $_.Group[0].FullName
+            "$($_.Name | Split-Path -Leaf): " + ((ffprobe -v error -select_streams v -show_entries stream=codec_name,width,height,r_frame_rate:format=duration -of csv=p=0 $f 2>&1) -join " ")
+        }) -join "`n"
+        Block "first piece of each video stream (codec, size, rate, seconds)" $probe
+    }
+    $first = $actions | Select-Object -First 1 | ConvertFrom-Json -ErrorAction SilentlyContinue
+    if ($first -and $first.video) {
+        $png = "$Dir\first-action.png"
+        & $exe frame --out $Dir --action $first.id --png $png | Out-Null
+        Note "- Frame for the first action: $(if (Test-Path $png) { 'cut OK' } else { 'FAILED' })"
+    }
+}
+
+if ($Compare) {
+    Note ""
+    Note "### Run A: GDI capture"
+    RecordOnce "gdi" "$Out\gdi"
+    Note ""
+    Note "### Run B: $Capture capture"
+    RecordOnce $Capture "$Out\$Capture"
 } else {
-    Note "- Waiting $Seconds s for a person to use the PC"
-}
-
-$proc.WaitForExit(($Seconds + 30) * 1000) | Out-Null
-if (-not $proc.HasExited) { & $exe stop --out $Out; $proc.WaitForExit(30000) | Out-Null }
-Note "- Recorder exit code: $($proc.ExitCode)"
-Note "- Recorder CPU time: $([Math]::Round($proc.TotalProcessorTime.TotalSeconds, 1)) s over about $Seconds s"
-
-$summary = Get-Content "$log.out" -Raw -ErrorAction SilentlyContinue
-Block "summary" $summary
-Block "recorder log (tail)" ((Get-Content $log -Tail 40 -ErrorAction SilentlyContinue) -join "`n")
-
-& $exe export --out $Out | Out-Null
-$actions = Get-Content "$Out\export\actions.jsonl" -ErrorAction SilentlyContinue
-Block "first 25 actions" (($actions | Select-Object -First 25) -join "`n")
-
-$db = "$Out\recording.sqlite"
-$segs = Get-ChildItem "$Out\video" -Recurse -Filter *.mp4 -ErrorAction SilentlyContinue
-$size = ($segs | Measure-Object Length -Sum).Sum
-Note "- Database: $([Math]::Round((Get-Item $db).Length / 1KB)) KB, video: $($segs.Count) pieces, $([Math]::Round($size / 1MB, 1)) MB"
-if ($segs) {
-    $probe = ffprobe -v error -select_streams v -show_entries stream=width,height,r_frame_rate:format=duration -of default=nw=1 $segs[0].FullName 2>&1 | Out-String
-    Block "first video piece" $probe
-}
-$first = $actions | Select-Object -First 1 | ConvertFrom-Json -ErrorAction SilentlyContinue
-if ($first -and $first.video) {
-    $png = "$Out\first-action.png"
-    & $exe frame --out $Out --action $first.id --png $png | Out-Null
-    Note "- Frame for the first action: $(if (Test-Path $png) { 'cut OK' } else { 'FAILED' })"
+    RecordOnce $Capture $Out
 }
 Note ""
 Note "Report ends."

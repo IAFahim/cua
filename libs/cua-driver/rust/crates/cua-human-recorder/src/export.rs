@@ -26,7 +26,8 @@ pub fn actions(conn: &Connection, session: i64) -> Result<Vec<Value>> {
         "SELECT a.id, a.kind, a.t_start_us, a.t_end_us, s.anchor_wall_us, a.origin, a.button,
                 a.x, a.y, a.x2, a.y2, a.dx, a.dy, a.click_count, a.key, a.vk, a.repeat,
                 a.modifiers, a.text, a.text_hidden, a.hwnd, a.pid,
-                e.json, e.error, t.tree_id, v.file, v.offset_s, a.anchor_seq
+                e.json, e.error, t.tree_id, v.file, v.offset_s, a.anchor_seq,
+                v.stream, v.x_in_frame, v.y_in_frame
          FROM actions a
          JOIN sessions s ON s.id = a.session_id
          LEFT JOIN elements e ON e.session_id = a.session_id AND e.seq = a.anchor_seq
@@ -67,6 +68,9 @@ pub fn actions(conn: &Connection, session: i64) -> Result<Vec<Value>> {
             "video": r.get::<_, Option<String>>(25)?.map(|file| json!({
                 "file": file,
                 "offset_s": r.get::<_, Option<f64>>(26).ok().flatten(),
+                "stream": r.get::<_, Option<i64>>(28).ok().flatten(),
+                "x": r.get::<_, Option<i64>>(29).ok().flatten(),
+                "y": r.get::<_, Option<i64>>(30).ok().flatten(),
             })),
             "seq": r.get::<_, i64>(27)?,
         }))
@@ -109,7 +113,7 @@ pub fn frame(dir: &Path, action_id: i64, png: &Path) -> Result<PathBuf> {
     let conn = store::open(&dir.join(crate::recorder::DB_FILE))?;
     let Some((file, offset)) = conn
         .query_row(
-            "SELECT file, offset_s FROM action_video WHERE action_id = ?1",
+            "SELECT file, offset_s FROM action_video WHERE action_id = ?1 LIMIT 1",
             params![action_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
         )
@@ -117,10 +121,7 @@ pub fn frame(dir: &Path, action_id: i64, png: &Path) -> Result<PathBuf> {
     else {
         bail!("action {action_id} has no video frame (no video, or the piece is not finished yet)");
     };
-    let ffmpeg = std::env::var_os("CUA_RECORDER_FFMPEG")
-        .map(PathBuf::from)
-        .or_else(cua_driver_core::video_ffmpeg::find_ffmpeg)
-        .context("ffmpeg not found")?;
+    let ffmpeg = crate::video::find_ffmpeg().context("ffmpeg not found")?;
     let status = std::process::Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-y", "-ss"])
         .arg(format!("{:.3}", offset.max(0.0)))

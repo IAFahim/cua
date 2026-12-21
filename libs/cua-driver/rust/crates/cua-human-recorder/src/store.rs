@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use crate::event::WindowRef;
 use crate::group::{Action, ActionKind, StoredRaw};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -125,31 +125,54 @@ CREATE TABLE IF NOT EXISTS gaps(
     detail TEXT
 );
 CREATE TABLE IF NOT EXISTS video(
-    session_id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL,
+    stream INTEGER NOT NULL,
+    capture TEXT NOT NULL,
+    encoder TEXT NOT NULL,
+    x INTEGER, y INTEGER, width INTEGER, height INTEGER,
+    is_primary INTEGER NOT NULL,
     start_wall_us INTEGER,
     start_source TEXT,
     fps INTEGER NOT NULL,
     segment_secs INTEGER NOT NULL,
     command_json TEXT NOT NULL,
-    error TEXT
+    error TEXT,
+    PRIMARY KEY(session_id, stream)
 );
 CREATE TABLE IF NOT EXISTS video_segments(
     session_id INTEGER NOT NULL,
+    stream INTEGER NOT NULL,
     idx INTEGER NOT NULL,
     file TEXT NOT NULL,
     start_s REAL NOT NULL,
     end_s REAL NOT NULL,
-    PRIMARY KEY(session_id, idx)
+    PRIMARY KEY(session_id, stream, idx)
 );
+CREATE TABLE IF NOT EXISTS stats(
+    session_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    json TEXT NOT NULL,
+    PRIMARY KEY(session_id, key)
+);
+-- Each action's frame: in the stream whose monitor holds the action's point
+-- (the primary stream for keys and typing, which have none), in the piece
+-- that covers its start. `x_in_frame`/`y_in_frame` place the point in it.
 CREATE VIEW IF NOT EXISTS action_video AS
 SELECT a.id AS action_id,
        a.session_id,
+       v.stream,
        g.file,
-       ((s.anchor_wall_us + a.t_start_us - v.start_wall_us) / 1e6) - g.start_s AS offset_s
+       ((s.anchor_wall_us + a.t_start_us - v.start_wall_us) / 1e6) - g.start_s AS offset_s,
+       a.x - COALESCE(v.x, 0) AS x_in_frame,
+       a.y - COALESCE(v.y, 0) AS y_in_frame
 FROM actions a
 JOIN sessions s ON s.id = a.session_id
 JOIN video v ON v.session_id = a.session_id AND v.start_wall_us IS NOT NULL
-JOIN video_segments g ON g.session_id = a.session_id
+ AND CASE
+       WHEN a.x IS NULL OR v.x IS NULL THEN v.is_primary = 1
+       ELSE a.x >= v.x AND a.x < v.x + v.width AND a.y >= v.y AND a.y < v.y + v.height
+     END
+JOIN video_segments g ON g.session_id = a.session_id AND g.stream = v.stream
  AND (s.anchor_wall_us + a.t_start_us - v.start_wall_us) / 1e6 >= g.start_s
  AND (s.anchor_wall_us + a.t_start_us - v.start_wall_us) / 1e6 < g.end_s;
 "#;
@@ -199,21 +222,35 @@ pub enum Record {
         t_us: u64,
     },
     VideoStarted {
+        stream: u32,
+        rect: Option<[i32; 4]>,
+        primary: bool,
+        capture: String,
+        encoder: String,
         fps: u32,
         segment_secs: u32,
         command_json: String,
     },
     VideoClock {
+        stream: u32,
         start_wall_us: u64,
         source: String,
     },
     VideoSegment {
+        stream: u32,
         idx: u32,
         file: String,
         start_s: f64,
         end_s: f64,
     },
-    VideoError(String),
+    VideoError {
+        stream: Option<u32>,
+        error: String,
+    },
+    Stat {
+        key: String,
+        json: String,
+    },
     End {
         wall_us: u64,
         reason: String,
@@ -244,6 +281,24 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?;
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(version) = existing {
+        anyhow::ensure!(
+            version == SCHEMA_VERSION.to_string(),
+            "{} was made by another version of the recorder (schema {version}, this one writes {SCHEMA_VERSION}); \
+             record into a new folder",
+            path.display()
+        );
+    }
     conn.execute_batch(SCHEMA)?;
     conn.execute(
         "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?1)",
@@ -541,40 +596,75 @@ fn write_one(tx: &rusqlite::Transaction<'_>, sid: i64, record: &Record) -> Resul
             .execute(params![*t_us as i64, sid, kind])?;
         }
         Record::VideoStarted {
+            stream,
+            rect,
+            primary,
+            capture,
+            encoder,
             fps,
             segment_secs,
             command_json,
         } => {
             tx.prepare_cached(
-                "INSERT OR REPLACE INTO video(session_id, fps, segment_secs, command_json) VALUES(?1,?2,?3,?4)",
+                "INSERT OR REPLACE INTO video(session_id, stream, capture, encoder, x, y, width, height, is_primary,
+                 fps, segment_secs, command_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             )?
-            .execute(params![sid, fps, segment_secs, command_json])?;
+            .execute(params![
+                sid,
+                stream,
+                capture,
+                encoder,
+                rect.map(|r| r[0]),
+                rect.map(|r| r[1]),
+                rect.map(|r| r[2]),
+                rect.map(|r| r[3]),
+                primary,
+                fps,
+                segment_secs,
+                command_json
+            ])?;
         }
         Record::VideoClock {
+            stream,
             start_wall_us,
             source,
         } => {
             tx.prepare_cached(
-                "UPDATE video SET start_wall_us = ?1, start_source = ?2 WHERE session_id = ?3",
+                "UPDATE video SET start_wall_us = ?1, start_source = ?2 WHERE session_id = ?3 AND stream = ?4",
             )?
-            .execute(params![*start_wall_us as i64, source, sid])?;
+            .execute(params![*start_wall_us as i64, source, sid, stream])?;
         }
         Record::VideoSegment {
+            stream,
             idx,
             file,
             start_s,
             end_s,
         } => {
             tx.prepare_cached(
-                "INSERT OR REPLACE INTO video_segments(session_id, idx, file, start_s, end_s) VALUES(?1,?2,?3,?4,?5)",
+                "INSERT OR REPLACE INTO video_segments(session_id, stream, idx, file, start_s, end_s)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
             )?
-            .execute(params![sid, idx, file, start_s, end_s])?;
+            .execute(params![sid, stream, idx, file, start_s, end_s])?;
         }
-        Record::VideoError(error) => {
+        Record::VideoError { stream, error } => match stream {
+            Some(stream) => {
+                tx.prepare_cached(
+                    "UPDATE video SET error = COALESCE(error || char(10), '') || ?1
+                     WHERE session_id = ?2 AND stream = ?3",
+                )?
+                .execute(params![error, sid, stream])?;
+            }
+            None => {
+                tx.prepare_cached("INSERT OR REPLACE INTO stats(session_id, key, json) VALUES(?1, 'video_error', ?2)")?
+                    .execute(params![sid, serde_json::to_string(error)?])?;
+            }
+        },
+        Record::Stat { key, json } => {
             tx.prepare_cached(
-                "UPDATE video SET error = COALESCE(error || char(10), '') || ?1 WHERE session_id = ?2",
+                "INSERT OR REPLACE INTO stats(session_id, key, json) VALUES(?1,?2,?3)",
             )?
-            .execute(params![error, sid])?;
+            .execute(params![sid, key, json])?;
         }
         Record::End { wall_us, reason } => {
             tx.prepare_cached(
@@ -758,10 +848,9 @@ mod tests {
     }
 
     #[test]
-    fn actions_map_to_the_video_segment_and_offset() {
+    fn actions_map_to_the_monitor_video_piece_and_offset() {
         let (_dir, mut store) = temp_store();
-        // The video's first frame came 2.5 s after the session anchor.
-        let click = |seq: u64, t_us: u64| {
+        let click = |seq: u64, t_us: u64, x: Option<i32>| {
             Record::Action(Action {
                 kind: ActionKind::Click {
                     button: Button::Left,
@@ -771,58 +860,103 @@ mod tests {
                 t_end_us: t_us,
                 anchor_seq: seq,
                 end_seq: seq,
-                x: Some(1),
-                y: Some(1),
+                x,
+                y: x.map(|_| 10),
                 modifiers: Modifiers::default(),
                 window: None,
                 origin: Origin::Hardware,
             })
         };
+        let started = |stream: u32, x: i32, primary: bool| Record::VideoStarted {
+            stream,
+            rect: Some([x, 0, 1920, 1080]),
+            primary,
+            capture: "ddagrab".into(),
+            encoder: "h264_nvenc".into(),
+            fps: 30,
+            segment_secs: 60,
+            command_json: "[]".into(),
+        };
+        let segment = |stream: u32, idx: u32, file: &str, start_s: f64| Record::VideoSegment {
+            stream,
+            idx,
+            file: file.into(),
+            start_s,
+            end_s: start_s + 60.0,
+        };
         store
             .write(&[
-                Record::VideoStarted {
-                    fps: 30,
-                    segment_secs: 60,
-                    command_json: "[]".into(),
-                },
+                // Monitor 1's first frame came 2.5 s after the session anchor,
+                // monitor 2's at 3 s.
+                started(0, 0, true),
                 Record::VideoClock {
+                    stream: 0,
                     start_wall_us: 1_002_500_000,
-                    source: "test".into(),
+                    source: "t".into(),
                 },
-                Record::VideoSegment {
-                    idx: 0,
-                    file: "a.mp4".into(),
-                    start_s: 0.0,
-                    end_s: 60.0,
+                segment(0, 0, "a.mp4", 0.0),
+                segment(0, 1, "b.mp4", 60.0),
+                started(1, 1920, false),
+                Record::VideoClock {
+                    stream: 1,
+                    start_wall_us: 1_003_000_000,
+                    source: "t".into(),
                 },
-                Record::VideoSegment {
-                    idx: 1,
-                    file: "b.mp4".into(),
-                    start_s: 60.0,
-                    end_s: 120.0,
-                },
-                click(1, 12_500_000),
-                click(2, 72_500_000),
-                click(3, 1_000_000),
+                segment(1, 0, "m2.mp4", 0.0),
+                click(1, 12_500_000, Some(100)),
+                click(2, 72_500_000, Some(100)),
+                click(3, 1_000_000, Some(100)),
+                click(4, 13_000_000, Some(2000)),
+                click(5, 14_500_000, None),
             ])
             .unwrap();
-        let rows: Vec<(i64, String, f64)> = store
+        let rows: Vec<(i64, i64, String, f64, Option<i64>)> = store
             .connection()
-            .prepare("SELECT action_id, file, offset_s FROM action_video ORDER BY action_id")
+            .prepare("SELECT action_id, stream, file, offset_s, x_in_frame FROM action_video ORDER BY action_id")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(
             rows.len(),
-            2,
-            "the click before the first frame has no frame"
+            4,
+            "the click before the first frame has no frame: {rows:?}"
         );
-        assert_eq!(rows[0].1, "a.mp4");
-        assert!((rows[0].2 - 10.0).abs() < 1e-9);
-        assert_eq!(rows[1].1, "b.mp4");
-        assert!((rows[1].2 - 10.0).abs() < 1e-9);
+        assert_eq!(
+            (rows[0].1, rows[0].2.as_str(), rows[0].4),
+            (0, "a.mp4", Some(100))
+        );
+        assert!((rows[0].3 - 10.0).abs() < 1e-9);
+        assert_eq!(rows[1].2, "b.mp4");
+        assert!((rows[1].3 - 10.0).abs() < 1e-9);
+        assert_eq!(
+            (rows[2].0, rows[2].1, rows[2].2.as_str(), rows[2].4),
+            (4, 1, "m2.mp4", Some(80))
+        );
+        assert!((rows[2].3 - 10.0).abs() < 1e-9);
+        assert_eq!(
+            (rows[3].0, rows[3].1),
+            (5, 0),
+            "a click with no point uses the primary monitor"
+        );
+    }
+
+    #[test]
+    fn a_folder_from_another_schema_is_refused() {
+        let (dir, store) = temp_store();
+        store
+            .connection()
+            .execute(
+                "UPDATE meta SET value = '1' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+        drop(store);
+        let error = open(&dir.path().join("recording.sqlite"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("new folder"), "{error}");
     }
 
     #[test]
