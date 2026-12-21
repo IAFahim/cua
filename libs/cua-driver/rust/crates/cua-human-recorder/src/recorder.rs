@@ -766,36 +766,49 @@ fn start_video(
                 .as_deref()
                 .is_some_and(|f| crate::video::has_filter(f, "ddagrab")),
         };
-    let plan: Vec<Stream> = if let Some(source) = &v.source_override {
-        vec![Stream {
+    // Ways to grab the screen, best first. Desktop Duplication converting on
+    // the GPU, then converting on the CPU (some drivers refuse the GPU
+    // conversion's texture), then GDI.
+    let mut attempts: Vec<Vec<Stream>> = Vec::new();
+    if let Some(source) = &v.source_override {
+        attempts.push(vec![Stream {
             index: 0,
             source: source.clone(),
             rect: None,
             primary: true,
-        }]
-    } else if use_dda {
-        let gpu_convert = ffmpeg
-            .as_deref()
-            .is_some_and(|f| crate::video::has_filter(f, "scale_d3d11"));
-        displays
-            .iter()
-            .enumerate()
-            .map(|(i, d)| Stream {
-                index: i as u32,
-                source: Source::Ddagrab {
-                    adapter: d.adapter,
-                    output: d.output,
-                    gpu_convert,
-                },
-                rect: Some(d.rect),
-                primary: d.primary,
-            })
-            .collect()
+        }]);
     } else {
-        vec![desktop(0)]
-    };
+        if use_dda {
+            let gpu = ffmpeg
+                .as_deref()
+                .is_some_and(|f| crate::video::has_filter(f, "scale_d3d11"));
+            for gpu_convert in [true, false] {
+                if gpu_convert && !gpu {
+                    continue;
+                }
+                let base = attempts.len() as u32 * 10;
+                attempts.push(
+                    displays
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| Stream {
+                            index: base + i as u32,
+                            source: Source::Ddagrab {
+                                adapter: d.adapter,
+                                output: d.output,
+                                gpu_convert,
+                            },
+                            rect: Some(d.rect),
+                            primary: d.primary,
+                        })
+                        .collect(),
+                );
+            }
+        }
+        attempts.push(vec![desktop(attempts.len() as u32 * 10)]);
+    }
 
-    let config = |stream: Stream, encoder: Encoder| {
+    let config = |stream: Stream| {
         let dir_name = format!("video/session_{session_id}/stream_{}", stream.index);
         VideoConfig {
             dir: out_dir.join(&dir_name),
@@ -808,48 +821,41 @@ fn start_video(
             file_prefix: format!("{dir_name}/"),
         }
     };
-    let mut started = Vec::new();
-    let mut failure = None;
-    for stream in plan {
-        let index = stream.index;
-        match SegmentedVideo::start(&config(stream, encoder), records.clone()) {
-            Ok(video) => started.push(video),
-            Err(error) => {
-                let message = format!("{error:#}");
-                let _ = records.send(Record::VideoError {
-                    stream: Some(index),
-                    error: message.clone(),
-                });
-                failure = Some(message);
-                break;
+    let mut last_failure = None;
+    for plan in attempts {
+        let mut started = Vec::new();
+        let mut failure = None;
+        for stream in plan {
+            let index = stream.index;
+            match SegmentedVideo::start(&config(stream), records.clone()) {
+                Ok(video) => started.push(video),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    let _ = records.send(Record::VideoError {
+                        stream: Some(index),
+                        error: message.clone(),
+                    });
+                    failure = Some(message);
+                    break;
+                }
+            }
+        }
+        match failure {
+            None => return (started, None),
+            Some(message) => {
+                tracing::warn!("video did not start this way, trying the next: {message}");
+                for video in started {
+                    let _ = video.stop();
+                }
+                last_failure = Some(message);
             }
         }
     }
-    let Some(failure) = failure else {
-        return (started, None);
-    };
-    for video in started.drain(..) {
-        let _ = video.stop();
-    }
-    if !use_dda {
-        tracing::error!("video did not start: {failure}");
-        let _ = records.send(Record::VideoError {
-            stream: None,
-            error: failure.clone(),
-        });
-        return (Vec::new(), Some(failure));
-    }
-    tracing::warn!("Desktop Duplication did not start, using GDI capture: {failure}");
-    // A fresh stream number, so the failed monitors' rows stay apart.
-    match SegmentedVideo::start(&config(desktop(90), Encoder::X264), records.clone()) {
-        Ok(video) => (vec![video], None),
-        Err(error) => {
-            let message = format!("{error:#}");
-            let _ = records.send(Record::VideoError {
-                stream: None,
-                error: message.clone(),
-            });
-            (Vec::new(), Some(message))
-        }
-    }
+    let failure = last_failure.unwrap_or_else(|| "no way to record video".into());
+    tracing::error!("video did not start: {failure}");
+    let _ = records.send(Record::VideoError {
+        stream: None,
+        error: failure.clone(),
+    });
+    (Vec::new(), Some(failure))
 }

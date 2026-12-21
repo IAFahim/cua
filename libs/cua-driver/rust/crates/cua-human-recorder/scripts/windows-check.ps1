@@ -120,10 +120,19 @@ public static class In {
   public static void Key(byte vk) { keybd_event(vk,0,0,UIntPtr.Zero); keybd_event(vk,0,2,UIntPtr.Zero); }
   public static void Wheel(int d) { mouse_event(0x800,0,0,d,UIntPtr.Zero); }
   public static void Move(int dx, int dy) { mouse_event(1,dx,dy,0,UIntPtr.Zero); }
-  public static void Drag(int x, int y, int dx, int steps) {
+  // Returns the slowest single move, in ms: how long Windows held up
+  // handing one pointer move on (hooks included), the stutter a person feels.
+  public static double Drag(int x, int y, int dx, int steps) {
     SetCursorPos(x, y); mouse_event(2,0,0,0,UIntPtr.Zero);
-    for (int i = 0; i < steps; i++) { mouse_event(1,dx,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(8); }
+    double worst = 0;
+    var sw = new System.Diagnostics.Stopwatch();
+    for (int i = 0; i < steps; i++) {
+      sw.Restart(); mouse_event(1,dx,0,0,UIntPtr.Zero); sw.Stop();
+      worst = Math.Max(worst, sw.Elapsed.TotalMilliseconds);
+      System.Threading.Thread.Sleep(8);
+    }
     mouse_event(4,0,0,0,UIntPtr.Zero);
+    return worst;
   }
 }
 "@ }
@@ -144,11 +153,9 @@ public static class In {
             [In]::Click($cx + 40, $cy + 20); Start-Sleep -Milliseconds 120; [In]::Click($cx + 40, $cy + 20)
             # Drag the window by its title bar to the right and back, about 2 s
             # of 125 Hz pointer moves each way, like a person moving a window.
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            [In]::Drag($cx, $r.T + 15, 6, 250); Start-Sleep -Milliseconds 300
-            [In]::Drag($cx + 1500, $r.T + 15, -6, 250)
-            $sw.Stop()
-            Note "- Drove Notepad at ($cx, $cy): click, typed 5 letters, Enter, 2 wheel notches, double click, two window drags of 250 moves ($([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s; 4.0 s if no move was held up)"
+            $w1 = [In]::Drag($cx, $r.T + 15, 6, 250); Start-Sleep -Milliseconds 300
+            $w2 = [In]::Drag($cx + 1500, $r.T + 15, -6, 250)
+            Note "- Drove Notepad at ($cx, $cy): click, typed 5 letters, Enter, 2 wheel notches, double click, two window drags of 250 moves (slowest single move: $([Math]::Round([Math]::Max($w1, $w2), 2)) ms)"
         } else {
             Note "- Could not find the Notepad window; no input was sent"
         }
