@@ -34,7 +34,7 @@ use crate::event::{KeyData, RawInput};
 use crate::group::{CharSource, GroupConfig, Grouper, Lookup, Out};
 use crate::platform::{InputHandle, InputSink, Platform};
 use crate::store::{Record, SessionInfo, Store, TreeJson};
-use crate::video::{wall_us, Encoder, SegmentedVideo, Source, Stream, VideoConfig};
+use crate::video::{wall_us, Convert, Encoder, SegmentedVideo, Source, Stream, VideoConfig};
 
 pub const DB_FILE: &str = "recording.sqlite";
 pub const STOP_FILE: &str = "STOP";
@@ -766,9 +766,9 @@ fn start_video(
                 .as_deref()
                 .is_some_and(|f| crate::video::has_filter(f, "ddagrab")),
         };
-    // Ways to grab the screen, best first. Desktop Duplication converting on
-    // the GPU, then converting on the CPU (some drivers refuse the GPU
-    // conversion's texture), then GDI.
+    // Ways to grab the screen, best first: Desktop Duplication handing GPU
+    // frames straight to a GPU encoder, then converting on the GPU (some
+    // drivers refuse that texture), then converting on the CPU, then GDI.
     let mut attempts: Vec<Vec<Stream>> = Vec::new();
     if let Some(source) = &v.source_override {
         attempts.push(vec![Stream {
@@ -782,10 +782,15 @@ fn start_video(
             let gpu = ffmpeg
                 .as_deref()
                 .is_some_and(|f| crate::video::has_filter(f, "scale_d3d11"));
-            for gpu_convert in [true, false] {
-                if gpu_convert && !gpu {
-                    continue;
-                }
+            // Zero copy needs a GPU encoder; GPU conversion needs scale_d3d11.
+            let ways = [Convert::ZeroCopy, Convert::Gpu, Convert::Cpu]
+                .into_iter()
+                .filter(|c| match c {
+                    Convert::ZeroCopy => encoder != Encoder::X264,
+                    Convert::Gpu => gpu,
+                    Convert::Cpu => true,
+                });
+            for convert in ways {
                 let base = attempts.len() as u32 * 10;
                 attempts.push(
                     displays
@@ -796,7 +801,7 @@ fn start_video(
                             source: Source::Ddagrab {
                                 adapter: d.adapter,
                                 output: d.output,
-                                gpu_convert,
+                                convert,
                             },
                             rect: Some(d.rect),
                             primary: d.primary,

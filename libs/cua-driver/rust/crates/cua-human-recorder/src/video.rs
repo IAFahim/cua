@@ -7,9 +7,9 @@
 //!
 //! - **Desktop Duplication (`ddagrab`)**, the default on Windows when ffmpeg
 //!   has it: one ffmpeg per monitor, frames taken from the compositor on the
-//!   GPU, converted to NV12 on the GPU where `scale_d3d11` exists, and
-//!   encoded with the GPU's encoder (NVENC, AMF or Quick Sync) when one
-//!   works. This does not stall the compositor the way a GDI copy does.
+//!   GPU and handed to the GPU's encoder (NVENC, AMF or Quick Sync) without
+//!   leaving it, or converted and copied down when that does not start.
+//!   This does not stall the compositor the way a GDI copy does.
 //! - **The driver's own path (`gdigrab`, or `x11grab` on Linux)**: one ffmpeg
 //!   copying the whole virtual desktop with GDI, encoded with libx264
 //!   `ultrafast`, as `video_ffmpeg.rs` does. The fallback.
@@ -49,11 +49,11 @@ pub enum Source {
     /// The whole desktop: `gdigrab desktop` on Windows, `x11grab` elsewhere.
     Desktop,
     /// One monitor through Desktop Duplication: DXGI adapter and output
-    /// index. `gpu_convert` converts to NV12 on the GPU (`scale_d3d11`).
+    /// index, and where its frames become what the encoder takes.
     Ddagrab {
         adapter: u32,
         output: u32,
-        gpu_convert: bool,
+        convert: Convert,
     },
     /// Plain ffmpeg input arguments whose frames carry wall-clock stamps.
     Input(Vec<String>),
@@ -71,6 +71,19 @@ impl Source {
             Self::Graph(_) => "graph",
         }
     }
+}
+
+/// Where Desktop Duplication's GPU frames are made ready for the encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Convert {
+    /// Handed to a GPU encoder as they are; the encoder converts them on the
+    /// GPU. No copy to the CPU at all.
+    ZeroCopy,
+    /// Converted to NV12 on the GPU (`scale_d3d11`), then copied down.
+    Gpu,
+    /// Copied down as BGRA and converted on the CPU.
+    Cpu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -205,28 +218,16 @@ pub fn desktop_input_args(fps: u32) -> Vec<String> {
 
 /// A filter graph that restamps `head`'s frames with the wall clock right
 /// after they are made, logs the first stamp, and hands the rest on as
-/// `[out]` starting from zero. `download` is what turns `head`'s frames
-/// into CPU frames (empty when they already are).
-pub fn clocked_graph(head: &str, download: &str, tail: &str) -> String {
-    let join = |a: &str, b: &str| {
-        if a.is_empty() {
-            b.to_owned()
-        } else if b.is_empty() {
-            a.to_owned()
-        } else {
-            format!("{a},{b}")
-        }
-    };
+/// `[out]` starting from zero, through the filters in `tail` (none to hand
+/// the frames on as they are).
+pub fn clocked_graph(head: &str, tail: &[&str]) -> String {
+    let mut out = vec!["setpts=PTS-STARTPTS"];
+    out.extend_from_slice(tail);
     format!(
         "{head},settb=1/1000000,setpts=RTCTIME,split[v][i];\
-         [i]select=eq(n\\,0),{}showinfo,nullsink;\
-         [v]setpts=PTS-STARTPTS,{}[out]",
-        if download.is_empty() {
-            String::new()
-        } else {
-            format!("{download},")
-        },
-        join(download, tail),
+         [i]select=eq(n\\,0),showinfo,nullsink;\
+         [v]{}[out]",
+        out.join(",")
     )
 }
 
@@ -252,7 +253,7 @@ pub fn ffmpeg_args(cfg: &VideoConfig) -> Vec<String> {
         Source::Ddagrab {
             adapter,
             output,
-            gpu_convert,
+            convert,
         } => {
             args.extend([
                 "-init_hw_device".into(),
@@ -261,19 +262,23 @@ pub fn ffmpeg_args(cfg: &VideoConfig) -> Vec<String> {
                 "dda".into(),
             ]);
             let head = format!("ddagrab=output_idx={output}:framerate={fps}:draw_mouse=1");
-            let download = if *gpu_convert {
-                "scale_d3d11=format=nv12,hwdownload,format=nv12".to_owned()
-            } else {
-                "hwdownload,format=bgra".to_owned()
-            };
-            let tail = if *gpu_convert && pix == "nv12" {
-                String::new()
-            } else {
-                format!("format={pix}")
+            let pix_filter = format!("format={pix}");
+            let tail: Vec<&str> = match convert {
+                Convert::ZeroCopy => vec![],
+                Convert::Gpu if pix == "nv12" => {
+                    vec!["scale_d3d11=format=nv12", "hwdownload", "format=nv12"]
+                }
+                Convert::Gpu => vec![
+                    "scale_d3d11=format=nv12",
+                    "hwdownload",
+                    "format=nv12",
+                    &pix_filter,
+                ],
+                Convert::Cpu => vec!["hwdownload", "format=bgra", &pix_filter],
             };
             args.extend([
                 "-filter_complex".into(),
-                clocked_graph(&head, &download, &tail),
+                clocked_graph(&head, &tail),
                 "-map".into(),
                 "[out]".into(),
             ]);
@@ -281,7 +286,7 @@ pub fn ffmpeg_args(cfg: &VideoConfig) -> Vec<String> {
         Source::Graph(head) => {
             args.extend([
                 "-filter_complex".into(),
-                clocked_graph(head, "", &format!("format={pix}")),
+                clocked_graph(head, &[&format!("format={pix}")]),
                 "-map".into(),
                 "[out]".into(),
             ]);
@@ -709,35 +714,30 @@ mod tests {
 
     #[test]
     fn desktop_duplication_grabs_one_monitor_on_its_adapter_and_restamps_it() {
-        let args = ffmpeg_args(&cfg(
-            Source::Ddagrab {
-                adapter: 1,
-                output: 0,
-                gpu_convert: true,
-            },
-            Encoder::Nvenc,
-        ));
+        let dda = |convert| Source::Ddagrab {
+            adapter: 1,
+            output: 0,
+            convert,
+        };
+        let graph = |args: Vec<String>| {
+            args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1].clone()
+        };
+        let args = ffmpeg_args(&cfg(dda(Convert::ZeroCopy), Encoder::Nvenc));
         let joined = args.join(" ");
         assert!(joined.contains("-init_hw_device d3d11va=dda:1 -filter_hw_device dda"));
-        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
-        assert_eq!(
-            graph,
-            "ddagrab=output_idx=0:framerate=30:draw_mouse=1,settb=1/1000000,setpts=RTCTIME,split[v][i];\
-             [i]select=eq(n\\,0),scale_d3d11=format=nv12,hwdownload,format=nv12,showinfo,nullsink;\
-             [v]setpts=PTS-STARTPTS,scale_d3d11=format=nv12,hwdownload,format=nv12[out]"
-        );
         assert!(joined.contains("-map [out] -c:v h264_nvenc"));
-        let cpu = ffmpeg_args(&cfg(
-            Source::Ddagrab {
-                adapter: 0,
-                output: 1,
-                gpu_convert: false,
-            },
-            Encoder::X264,
-        ));
-        assert!(cpu
-            .iter()
-            .any(|a| a
-                .ends_with("[v]setpts=PTS-STARTPTS,hwdownload,format=bgra,format=yuv420p[out]")));
+        // The graph run 7's probe on an RTX 3060 showed working.
+        assert_eq!(
+            graph(args),
+            "ddagrab=output_idx=0:framerate=30:draw_mouse=1,settb=1/1000000,setpts=RTCTIME,split[v][i];\
+             [i]select=eq(n\\,0),showinfo,nullsink;[v]setpts=PTS-STARTPTS[out]"
+        );
+        assert!(
+            graph(ffmpeg_args(&cfg(dda(Convert::Gpu), Encoder::Nvenc))).ends_with(
+                "[v]setpts=PTS-STARTPTS,scale_d3d11=format=nv12,hwdownload,format=nv12[out]"
+            )
+        );
+        assert!(graph(ffmpeg_args(&cfg(dda(Convert::Cpu), Encoder::X264)))
+            .ends_with("[v]setpts=PTS-STARTPTS,hwdownload,format=bgra,format=yuv420p[out]"));
     }
 }
