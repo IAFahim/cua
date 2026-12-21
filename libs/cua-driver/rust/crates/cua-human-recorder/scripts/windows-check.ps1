@@ -38,7 +38,8 @@ function Native($command) {
 }
 function Finish($code) {
     New-Item -ItemType Directory -Force $Out | Out-Null
-    $report -join "`n" | Set-Content -Encoding utf8 "$Out\report.md"
+    # UTF-8 without a byte-order mark, so the comment starts with the marker.
+    [System.IO.File]::WriteAllText("$Out\report.md", ($report -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "Report saved to $Out\report.md"
     exit $code
 }
@@ -86,6 +87,8 @@ $recArgs = @("record", "--out", $Out, "--duration", "$($Seconds)s")
 if ($Mode -eq "auto") { $recArgs += "--include-injected" }
 $log = Join-Path $env:TEMP "cua-recorder-check.log"
 $proc = Start-Process -FilePath $exe -ArgumentList $recArgs -PassThru -NoNewWindow -RedirectStandardOutput "$log.out" -RedirectStandardError $log
+# Hold the handle now, or ExitCode and CPU time read as empty after exit.
+$null = $proc.Handle
 Start-Sleep -Seconds 3
 
 if ($Mode -eq "auto") {

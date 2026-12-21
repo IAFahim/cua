@@ -42,6 +42,8 @@ pub const STOP_FILE: &str = "STOP";
 pub struct VideoOptions {
     pub fps: u32,
     pub segment_secs: u32,
+    pub crf: u32,
+    pub keyframe_secs: u32,
     #[serde(skip)]
     pub input_override: Option<Vec<String>>,
 }
@@ -71,6 +73,8 @@ impl RecorderOptions {
             video: Some(VideoOptions {
                 fps: 30,
                 segment_secs: 60,
+                crf: 23,
+                keyframe_secs: 10,
                 input_override: None,
             }),
             element_lookups: true,
@@ -118,6 +122,8 @@ pub struct Summary {
     pub dropped_inputs: u64,
     pub skipped_lookups: u64,
     pub video_error: Option<String>,
+    /// Monitors and DPI as the recorder saw them, to compare with the video.
+    pub screen: Option<serde_json::Value>,
 }
 
 pub struct Recorder {
@@ -236,6 +242,8 @@ impl Recorder {
                     dir: opts.out_dir.join(&dir_name),
                     fps: v.fps,
                     segment_secs: v.segment_secs,
+                    crf: v.crf,
+                    keyframe_secs: v.keyframe_secs,
                     input_override: v.input_override.clone(),
                     file_prefix: format!("{dir_name}/"),
                 };
@@ -362,6 +370,11 @@ pub fn summarize(db: &Path, session_id: i64) -> Result<Summary> {
         )?,
         gaps: count("SELECT count(*) FROM gaps WHERE session_id = ?1")?,
         video_segments: count("SELECT count(*) FROM video_segments WHERE session_id = ?1")?,
+        screen: conn
+            .query_row("SELECT screen_json FROM sessions WHERE id = ?1", [session_id], |row| {
+                row.get::<_, Option<String>>(0)
+            })?
+            .and_then(|s| serde_json::from_str(&s).ok()),
         ..Default::default()
     })
 }

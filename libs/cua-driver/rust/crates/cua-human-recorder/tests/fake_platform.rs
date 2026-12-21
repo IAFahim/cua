@@ -293,6 +293,8 @@ fn video_pieces_are_listed_while_recording() {
     opts.video = Some(cua_human_recorder::recorder::VideoOptions {
         fps: 10,
         segment_secs: 1,
+        crf: 23,
+        keyframe_secs: 10,
         input_override: Some(
             ["-re", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10"]
                 .map(str::to_owned)

@@ -91,6 +91,8 @@ fn a_frame_lands_within_a_frame_or_two_of_the_screen_change() {
             dir: dir.path().to_path_buf(),
             fps: 30,
             segment_secs: 1,
+            crf: 23,
+            keyframe_secs: 10,
             input_override: Some(
                 [
                     "-f",

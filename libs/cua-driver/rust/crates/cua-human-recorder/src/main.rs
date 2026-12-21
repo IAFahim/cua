@@ -32,6 +32,8 @@ RECORD OPTIONS:
   --no-elements         Do not look up the control under each click
   --fps N               Video frames per second (default 30)
   --segment-secs N      Length of each video piece (default 60)
+  --crf N               Video quality, lower is sharper and bigger (default 23)
+  --keyframe-secs N     Seconds between keyframes inside a piece (default 10)
   --move-hz N           Pointer moves kept per second (default 30, 0 = none)
 
 Run it in the desktop session you want to record. To capture input going to
@@ -131,9 +133,13 @@ fn run(argv: Vec<String>) -> Result<()> {
             opts.element_lookups = !args.flag("--no-elements");
             let fps = args.number("--fps")?.unwrap_or(30u32);
             let segment_secs = args.number("--segment-secs")?.unwrap_or(60u32);
+            let crf = args.number("--crf")?.unwrap_or(23u32);
+            let keyframe_secs = args.number("--keyframe-secs")?.unwrap_or(10u32);
             opts.video = (!no_video).then_some(VideoOptions {
                 fps,
                 segment_secs,
+                crf,
+                keyframe_secs,
                 input_override: None,
             });
             if let Some(hz) = args.number::<u64>("--move-hz")? {

@@ -37,6 +37,12 @@ pub struct VideoConfig {
     pub dir: PathBuf,
     pub fps: u32,
     pub segment_secs: u32,
+    /// x264 quality: lower is sharper and bigger (18 to 30 is sensible).
+    pub crf: u32,
+    /// Seconds between keyframes inside a piece. Keyframes are most of the
+    /// size of a mostly still desktop, so they are spaced out; each piece
+    /// still starts on one.
+    pub keyframe_secs: u32,
     /// Overrides the ffmpeg input, for tests: `["-f", "lavfi", "-i", ...]`.
     pub input_override: Option<Vec<String>>,
     /// Put before each piece's file name when it is stored, so the database
@@ -87,8 +93,10 @@ pub fn ffmpeg_args(cfg: &VideoConfig) -> Vec<String> {
             .clone()
             .unwrap_or_else(|| desktop_input_args(cfg.fps)),
     );
-    let gop = cfg.fps.max(1).to_string();
+    let gop = (cfg.fps.max(1) * cfg.keyframe_secs.max(1)).to_string();
     let seg = cfg.segment_secs.max(1).to_string();
+    let crf = cfg.crf.to_string();
+    let force = format!("expr:gte(t,n_forced*{seg})");
     args.extend(
         [
             // yuv420p needs even sizes; pad rather than crop (as the driver).
@@ -98,12 +106,16 @@ pub fn ffmpeg_args(cfg: &VideoConfig) -> Vec<String> {
             "libx264",
             "-preset",
             "ultrafast",
+            "-crf",
+            &crf,
             "-pix_fmt",
             "yuv420p",
-            // A keyframe every second, so a piece can end within a second of
-            // its target length.
             "-g",
             &gop,
+            // A keyframe exactly where each piece should start, so pieces
+            // are cut on time even with keyframes far apart.
+            "-force_key_frames",
+            &force,
             "-f",
             "segment",
             "-segment_time",
@@ -373,6 +385,8 @@ mod tests {
             dir: "v".into(),
             fps: 30,
             segment_secs: 60,
+            crf: 23,
+            keyframe_secs: 10,
             input_override: None,
             file_prefix: String::new(),
         });
