@@ -1,0 +1,47 @@
+[package]
+name = "cua-human-recorder"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Passive recorder of a person's own mouse, keyboard, UI Automation and screen video, for building demonstrations."
+
+[[bin]]
+name = "cua-human-recorder"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+zstd = { workspace = true }
+sha2 = { workspace = true }
+# One file per recording, no server. `bundled` compiles SQLite itself, so no
+# system library is needed on Windows.
+rusqlite = { version = "0.37", features = ["bundled"] }
+ctrlc = "3.4"
+cua-driver-core = { path = "../cua-driver-core" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+platform-windows = { path = "../platform-windows" }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,815 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Windows: desktop-wide low-level hooks, UI Automation lookups, and the
+//! foreground window.
+//!
+//! The hooks are trycua/cua#8618's (`WH_MOUSE_LL` and `WH_KEYBOARD_LL` on a
+//! thread of their own; device, driver or injected origin from the injected
+//! flag and the driver's `dwExtraInfo` tag; the target window from mouse
+//! capture, the point, or wheel routing). Each callback reads a few cheap
+//! values, builds a [`RawInput`], pushes it onto a bounded queue without
+//! waiting, and passes the input on. Windows silently removes a low-level
+//! hook whose callback takes too long (`LowLevelHooksTimeout`, about a
+//! second at most), so nothing else may happen here: UI Automation runs on
+//! the recorder's worker thread.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::sync::Mutex;
+
+use serde_json::json;
+use windows::core::{Interface, BSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
+    UIA_ValuePatternId,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, ToUnicodeEx, HKL,
+    LASTINPUTINFO,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW, SystemParametersInfoW,
+    TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GUITHREADINFO, HC_ACTION,
+    HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED,
+    MOUSEWHEEL_ROUTING_HYBRID, MOUSEWHEEL_ROUTING_MOUSE_POS, MSG, MSLLHOOKSTRUCT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SPI_GETMOUSEWHEELROUTING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_QUIT,
+};
+
+use crate::event::{Button, KeyData, Modifiers, Origin, RawInput, RawKind, WindowRef};
+use crate::keys;
+use crate::platform::{InputHandle, InputSink, Platform, TreeSnapshot, WindowInfo};
+use crate::tree::{self, Node};
+
+/// `dwExtraInfo` on the mouse input the driver sends with `SendInput`
+/// (trycua/cua#8618), so its own clicks are told apart.
+pub const DRIVER_INPUT_TAG: usize = 0x6375_6164;
+
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+
+/// Decode a low-level mouse message (from trycua/cua#8618, with the wheel
+/// delta kept). `mouse_data` is `MSLLHOOKSTRUCT::mouseData`.
+pub fn mouse_kind(message: u32, mouse_data: u32) -> Option<RawKind> {
+    let x_button = || match mouse_data >> 16 {
+        2 => Button::X2,
+        _ => Button::X1,
+    };
+    let delta = i32::from((mouse_data >> 16) as u16 as i16);
+    Some(match message {
+        WM_MOUSEMOVE => RawKind::MouseMove,
+        WM_LBUTTONDOWN => RawKind::MouseDown(Button::Left),
+        WM_LBUTTONUP => RawKind::MouseUp(Button::Left),
+        WM_RBUTTONDOWN => RawKind::MouseDown(Button::Right),
+        WM_RBUTTONUP => RawKind::MouseUp(Button::Right),
+        WM_MBUTTONDOWN => RawKind::MouseDown(Button::Middle),
+        WM_MBUTTONUP => RawKind::MouseUp(Button::Middle),
+        WM_XBUTTONDOWN => RawKind::MouseDown(x_button()),
+        WM_XBUTTONUP => RawKind::MouseUp(x_button()),
+        WM_MOUSEWHEEL => RawKind::Wheel {
+            delta,
+            horizontal: false,
+        },
+        WM_MOUSEHWHEEL => RawKind::Wheel {
+            delta,
+            horizontal: true,
+        },
+        _ => return None,
+    })
+}
+
+pub fn origin(injected: bool, extra_info: usize) -> Origin {
+    match (injected, extra_info) {
+        (false, _) => Origin::Hardware,
+        (true, DRIVER_INPUT_TAG) => Origin::Driver,
+        (true, _) => Origin::Injected,
+    }
+}
+
+// ── Hooks ────────────────────────────────────────────────────────────────
+
+static SINK: Mutex<Option<InputSink>> = Mutex::new(None);
+/// The OS time (`GetTickCount` clock) of the last input a hook saw.
+static LAST_HOOK_TICK: AtomicU32 = AtomicU32::new(0);
+/// The last `GetLastInputInfo` time already reported as missed.
+static LAST_REPORTED_MISS: AtomicU32 = AtomicU32::new(0);
+
+fn send(input: RawInput) {
+    // Uncontended except for the moment the listener starts or stops.
+    if let Ok(guard) = SINK.lock() {
+        if let Some(sink) = guard.as_ref() {
+            sink.send(input);
+        }
+    }
+}
+
+fn now_us() -> u64 {
+    SINK.lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(InputSink::now_us))
+        .unwrap_or(0)
+}
+
+fn owner(hwnd: HWND) -> Option<WindowRef> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    Some(WindowRef {
+        hwnd: hwnd.0 as u64,
+        pid,
+    })
+}
+
+fn wheel_routing() -> u32 {
+    let mut routing = MOUSEWHEEL_ROUTING_MOUSE_POS;
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSEWHEELROUTING,
+            0,
+            Some(&mut routing as *mut u32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    routing
+}
+
+fn is_store_app_window(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    let length = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    matches!(
+        String::from_utf16_lossy(&class[..length]).as_str(),
+        "ApplicationFrameWindow" | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+/// The top-level window mouse input goes to (trycua/cua#8618): the one
+/// holding mouse capture, as during a drag; else the one under the
+/// pointer, except a wheel that Windows routes to the focused window.
+fn mouse_target(kind: RawKind, point: POINT) -> HWND {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok() && !info.hwndCapture.0.is_null() {
+        return unsafe { GetAncestor(info.hwndCapture, GA_ROOT) };
+    }
+    let under = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+    if !matches!(kind, RawKind::Wheel { .. }) {
+        return under;
+    }
+    match wheel_routing() {
+        MOUSEWHEEL_ROUTING_MOUSE_POS => under,
+        MOUSEWHEEL_ROUTING_HYBRID if is_store_app_window(under) => under,
+        _ => unsafe { GetForegroundWindow() },
+    }
+}
+
+fn key_down_now(vk: u16) -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0
+}
+
+fn modifiers_now() -> Modifiers {
+    let lctrl = key_down_now(keys::VK_LCONTROL);
+    let ralt = key_down_now(keys::VK_RMENU);
+    Modifiers {
+        ctrl: key_down_now(keys::VK_CONTROL),
+        alt: key_down_now(keys::VK_MENU),
+        shift: key_down_now(keys::VK_SHIFT),
+        meta: key_down_now(keys::VK_LWIN) || key_down_now(keys::VK_RWIN),
+        altgr: lctrl && ralt,
+    }
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if let Some(kind) = mouse_kind(wparam.0 as u32, info.mouseData) {
+            LAST_HOOK_TICK.store(info.time, Ordering::Relaxed);
+            send(RawInput {
+                t_us: now_us(),
+                os_time_ms: info.time,
+                kind,
+                x: info.pt.x,
+                y: info.pt.y,
+                origin: origin(info.flags & LLMHF_INJECTED != 0, info.dwExtraInfo),
+                window: owner(mouse_target(kind, info.pt)),
+            });
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let down = match wparam.0 as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => Some(true),
+            WM_KEYUP | WM_SYSKEYUP => Some(false),
+            _ => None,
+        };
+        if let Some(down) = down {
+            LAST_HOOK_TICK.store(info.time, Ordering::Relaxed);
+            let foreground = unsafe { GetForegroundWindow() };
+            let thread = unsafe { GetWindowThreadProcessId(foreground, None) };
+            let data = KeyData {
+                vk: info.vkCode as u16,
+                scan: info.scanCode as u16,
+                extended: info.flags.contains(LLKHF_EXTENDED),
+                modifiers: modifiers_now(),
+                caps_lock: unsafe { GetKeyState(i32::from(keys::VK_CAPITAL)) } & 1 != 0,
+                layout: unsafe { GetKeyboardLayout(thread) }.0 as u64,
+            };
+            send(RawInput {
+                t_us: now_us(),
+                os_time_ms: info.time,
+                kind: if down {
+                    RawKind::KeyDown(data)
+                } else {
+                    RawKind::KeyUp(data)
+                },
+                x: 0,
+                y: 0,
+                origin: origin(info.flags.contains(LLKHF_INJECTED), info.dwExtraInfo),
+                window: owner(foreground),
+            });
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+struct Hooks {
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputHandle for Hooks {
+    fn stop(mut self: Box<Self>) {
+        self.shutdown();
+    }
+}
+
+impl Hooks {
+    fn shutdown(&mut self) {
+        if self.thread_id != 0 {
+            let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            self.thread_id = 0;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Ok(mut sink) = SINK.lock() {
+            *sink = None;
+        }
+    }
+}
+
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn start_hooks(sink: InputSink) -> anyhow::Result<Box<dyn InputHandle>> {
+    *SINK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("listener state poisoned"))? = Some(sink);
+    LAST_HOOK_TICK.store(unsafe { GetTickCount() }, Ordering::Relaxed);
+    let (ready, started) = mpsc::channel::<Result<u32, String>>();
+    let thread = std::thread::Builder::new()
+        .name("cua-recorder-hooks".into())
+        .spawn(move || {
+            if let Err(error) = platform_windows::dpi::use_per_monitor_v2_for_current_thread() {
+                let _ = ready.send(Err(error));
+                return;
+            }
+            let module = unsafe { GetModuleHandleW(None) }
+                .ok()
+                .map(|m| HINSTANCE(m.0));
+            let mouse: HHOOK =
+                match unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0) } {
+                    Ok(hook) => hook,
+                    Err(error) => {
+                        let _ = ready.send(Err(format!("WH_MOUSE_LL: {error}")));
+                        return;
+                    }
+                };
+            let keyboard = match unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0)
+            } {
+                Ok(hook) => hook,
+                Err(error) => {
+                    let _ = unsafe { UnhookWindowsHookEx(mouse) };
+                    let _ = ready.send(Err(format!("WH_KEYBOARD_LL: {error}")));
+                    return;
+                }
+            };
+            let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+            // Low-level hooks are called through this thread's message loop.
+            let mut msg = MSG::default();
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(mouse);
+                let _ = UnhookWindowsHookEx(keyboard);
+            }
+        })?;
+    let thread_id = started
+        .recv()
+        .map_err(|_| anyhow::anyhow!("the hook thread ended before installing the hooks"))?
+        .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(Box::new(Hooks {
+        thread_id,
+        thread: Some(thread),
+    }))
+}
+
+// ── Processes and windows ────────────────────────────────────────────────
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn token_elevated(process: HANDLE) -> Option<bool> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    let token = OwnedHandle(token);
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    }
+    .ok()?;
+    Some(elevation.TokenIsElevated != 0)
+}
+
+/// The executable's file name, and whether it runs elevated. A process
+/// that can be opened but whose token cannot be read from here almost
+/// always runs at a higher integrity level, so it counts as elevated.
+fn process_info(pid: u32) -> (Option<String>, Option<bool>) {
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return (None, None);
+    };
+    let process = OwnedHandle(process);
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let name = unsafe {
+        QueryFullProcessImageNameW(
+            process.0,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()
+    .map(|_| String::from_utf16_lossy(&buf[..len as usize]))
+    .and_then(|path| path.rsplit(['\\', '/']).next().map(str::to_owned));
+    let elevated = token_elevated(process.0).or(Some(true));
+    (name, elevated)
+}
+
+fn window_text(hwnd: HWND) -> Option<String> {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+}
+
+fn class_name(hwnd: HWND) -> Option<String> {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+}
+
+fn window_info(hwnd: HWND) -> Option<WindowInfo> {
+    let window = owner(hwnd)?;
+    let (process, elevated) = process_info(window.pid);
+    let mut rect = RECT::default();
+    let rect = unsafe { GetWindowRect(hwnd, &mut rect) }
+        .ok()
+        .map(|_| [rect.left, rect.top, rect.right, rect.bottom]);
+    Some(WindowInfo {
+        window,
+        process,
+        title: window_text(hwnd),
+        class: class_name(hwnd),
+        elevated,
+        rect,
+    })
+}
+
+// ── UI Automation (worker thread only) ──────────────────────────────────
+
+thread_local! {
+    static UIA: std::cell::RefCell<Option<IUIAutomation>> = const { std::cell::RefCell::new(None) };
+}
+
+fn uia() -> Result<IUIAutomation, String> {
+    UIA.with(|cell| {
+        if let Some(uia) = cell.borrow().as_ref() {
+            return Ok(uia.clone());
+        }
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("UI Automation unavailable: {e}"))?;
+        // Give up on an app that does not answer, instead of the default
+        // tens of seconds, so one hung app cannot stall the recording.
+        if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+            let _ = unsafe { uia2.SetConnectionTimeout(1000) };
+            let _ = unsafe { uia2.SetTransactionTimeout(1500) };
+        }
+        *cell.borrow_mut() = Some(uia.clone());
+        Ok(uia)
+    })
+}
+
+fn bstr(value: windows::core::Result<BSTR>) -> Option<String> {
+    value.ok().map(|s| s.to_string()).filter(|s| !s.is_empty())
+}
+
+fn element_json(e: &IUIAutomationElement, keep_text: bool, with_value: bool) -> serde_json::Value {
+    unsafe {
+        let control_type =
+            tree::control_type_name(e.CurrentControlType().map(|c| c.0).unwrap_or(0));
+        let is_password = e.CurrentIsPassword().ok().map(|b| b.as_bool());
+        let rect = e
+            .CurrentBoundingRectangle()
+            .ok()
+            .map(|r| [r.left, r.top, r.right, r.bottom]);
+        let value = (with_value && tree::keep_value(control_type, is_password, keep_text))
+            .then(|| {
+                e.GetCurrentPattern(UIA_ValuePatternId)
+                    .and_then(|p| p.cast::<IUIAutomationValuePattern>())
+                    .and_then(|p| p.CurrentValue())
+                    .ok()
+                    .map(|v| v.to_string())
+            })
+            .flatten();
+        json!({
+            "control_type": control_type,
+            "name": bstr(e.CurrentName()),
+            "automation_id": bstr(e.CurrentAutomationId()),
+            "class_name": bstr(e.CurrentClassName()),
+            "framework_id": bstr(e.CurrentFrameworkId()),
+            "rect": rect,
+            "enabled": e.CurrentIsEnabled().ok().map(|b| b.as_bool()),
+            "has_focus": e.CurrentHasKeyboardFocus().ok().map(|b| b.as_bool()),
+            "is_password": is_password,
+            "value": value,
+            "pid": e.CurrentProcessId().ok(),
+            "hwnd": e.CurrentNativeWindowHandle().ok().map(|h| h.0 as u64).filter(|h| *h != 0),
+        })
+    }
+}
+
+fn element_at(x: i32, y: i32, keep_text: bool) -> Result<String, String> {
+    let uia = uia()?;
+    unsafe {
+        let hit = uia
+            .ElementFromPoint(POINT { x, y })
+            .map_err(|e| format!("ElementFromPoint: {e}"))?;
+        let mut ancestors = Vec::new();
+        if let Ok(walker) = uia.ControlViewWalker() {
+            let mut current = hit.clone();
+            while ancestors.len() < 8 {
+                let Ok(parent) = walker.GetParentElement(&current) else {
+                    break;
+                };
+                ancestors.push(element_json(&parent, keep_text, false));
+                current = parent;
+            }
+        }
+        let root = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        Ok(json!({
+            "element": element_json(&hit, keep_text, true),
+            "ancestors": ancestors,
+            "window": owner(root),
+        })
+        .to_string())
+    }
+}
+
+fn focused_is_password() -> Option<bool> {
+    let uia = uia().ok()?;
+    unsafe {
+        uia.GetFocusedElement()
+            .ok()?
+            .CurrentIsPassword()
+            .ok()
+            .map(|b| b.as_bool())
+    }
+}
+
+/// The driver's own tree walk (`platform_windows::uia`), bounded in time
+/// and size, stored in the recorder's format.
+fn window_tree(window: WindowRef, keep_text: bool) -> Result<TreeSnapshot, String> {
+    use cua_driver_core::walk_budget::WalkBudget;
+    let mut budget = WalkBudget::new(2000, platform_windows::uia::DEFAULT_MAX_TOTAL_ELEMENTS);
+    let result = platform_windows::uia::walk_tree_budgeted(
+        window.hwnd,
+        None,
+        platform_windows::uia::DEFAULT_MAX_DEPTH,
+        &mut budget,
+    );
+    if result.nodes.is_empty() {
+        return Err(result.tree_markdown);
+    }
+    let nodes: Vec<Node> = result
+        .nodes
+        .iter()
+        .map(|n| Node {
+            element_index: n.element_index,
+            parent_element_index: n.parent_element_index,
+            depth: n.depth,
+            control_type: n.control_type.clone(),
+            name: n.name.clone(),
+            value: n.value.clone(),
+            automation_id: n.automation_id.clone(),
+            help_text: n.help_text.clone(),
+            actions: n.actions.clone(),
+            enabled: n.enabled,
+            selected: n.selected,
+            is_password: n.is_password,
+            rect: n.rect.map(|(l, t, r, b)| [l, t, r, b]),
+            in_web_content: n.in_web_content,
+        })
+        .collect();
+    let complete = result.elements_complete;
+    release_nodes(result.nodes);
+    let info = window_info(HWND(window.hwnd as *mut _));
+    Ok(TreeSnapshot {
+        json: tree::tree_json(
+            nodes,
+            complete,
+            keep_text,
+            serde_json::to_value(info).unwrap_or_default(),
+        ),
+        complete,
+    })
+}
+
+/// The walk hands back retained COM pointers; release them as the driver's
+/// own `release_walk_nodes` does.
+fn release_nodes(nodes: Vec<platform_windows::uia::UiaNode>) {
+    use windows::Win32::UI::Accessibility::IAccessible;
+    for node in nodes {
+        if node.element_ptr == 0 {
+            continue;
+        }
+        unsafe {
+            if node.msaa_role.is_some() {
+                drop(IAccessible::from_raw(node.element_ptr as *mut _));
+            } else {
+                drop(IUIAutomationElement::from_raw(node.element_ptr as *mut _));
+            }
+        }
+    }
+}
+
+// ── Screen ───────────────────────────────────────────────────────────────
+
+unsafe extern "system" fn monitor_proc(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> windows::core::BOOL {
+    let list = unsafe { &mut *(data.0 as *mut Vec<serde_json::Value>) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let (mut dx, mut dy) = (0u32, 0u32);
+        let dpi = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }
+            .ok()
+            .map(|_| dx);
+        let r = info.rcMonitor;
+        list.push(json!({
+            "rect": [r.left, r.top, r.right, r.bottom],
+            "primary": info.dwFlags & 1 != 0,
+            "dpi": dpi,
+        }));
+    }
+    true.into()
+}
+
+// ── Platform ─────────────────────────────────────────────────────────────
+
+pub struct WindowsPlatform;
+
+impl WindowsPlatform {
+    pub fn new() -> Self {
+        // Physical pixels everywhere, as the driver's own manifest declares.
+        let _ = unsafe {
+            windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            )
+        };
+        Self
+    }
+}
+
+impl Default for WindowsPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Platform for WindowsPlatform {
+    fn start_input(&self, sink: InputSink) -> anyhow::Result<Box<dyn InputHandle>> {
+        start_hooks(sink)
+    }
+
+    fn element_at(&self, x: i32, y: i32, keep_text: bool) -> Result<String, String> {
+        element_at(x, y, keep_text)
+    }
+
+    fn window_tree(&self, window: WindowRef, keep_text: bool) -> Result<TreeSnapshot, String> {
+        window_tree(window, keep_text)
+    }
+
+    fn focused_is_password(&self) -> Option<bool> {
+        focused_is_password()
+    }
+
+    fn foreground(&self) -> Option<WindowInfo> {
+        window_info(unsafe { GetForegroundWindow() })
+    }
+
+    fn self_elevated(&self) -> bool {
+        token_elevated(unsafe { GetCurrentProcess() }) == Some(true)
+    }
+
+    fn screen_json(&self) -> Option<String> {
+        let mut monitors: Vec<serde_json::Value> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(monitor_proc),
+                LPARAM(&mut monitors as *mut _ as isize),
+            );
+        }
+        let virtual_screen = unsafe {
+            [
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            ]
+        };
+        Some(
+            json!({
+                "virtual_screen": {"x": virtual_screen[0], "y": virtual_screen[1], "width": virtual_screen[2], "height": virtual_screen[3]},
+                "monitors": monitors,
+                "system_dpi": unsafe { GetDpiForSystem() },
+                "coordinates": "physical pixels (per-monitor DPI aware v2)",
+            })
+            .to_string(),
+        )
+    }
+
+    fn char_for(&self, key: &KeyData) -> Option<char> {
+        let mut state = [0u8; 256];
+        if key.modifiers.shift {
+            state[keys::VK_SHIFT as usize] = 0x80;
+        }
+        if key.modifiers.altgr {
+            state[keys::VK_CONTROL as usize] = 0x80;
+            state[keys::VK_MENU as usize] = 0x80;
+        }
+        if key.caps_lock {
+            state[keys::VK_CAPITAL as usize] = 0x01;
+        }
+        let mut buf = [0u16; 8];
+        // Flag 4: leave the kernel's dead-key state alone.
+        let n = unsafe {
+            ToUnicodeEx(
+                u32::from(key.vk),
+                u32::from(key.scan),
+                &state,
+                &mut buf,
+                4,
+                Some(HKL(key.layout as *mut _)),
+            )
+        };
+        if n == 1 {
+            char::from_u32(u32::from(buf[0])).filter(|c| !c.is_control())
+        } else {
+            None
+        }
+    }
+
+    fn init_worker_thread(&self) {
+        let _ = platform_windows::dpi::use_per_monitor_v2_for_current_thread();
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    }
+
+    fn input_missed_since_last_check(&self, _last_hook_us: Option<u64>) -> bool {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+            return false;
+        }
+        let hook = LAST_HOOK_TICK.load(Ordering::Relaxed);
+        let now = unsafe { GetTickCount() };
+        // Input the hooks never saw, older than two seconds so a callback
+        // still running is not mistaken for a lost hook.
+        let missed =
+            info.dwTime.wrapping_sub(hook) as i32 > 0 && now.wrapping_sub(info.dwTime) > 2000;
+        if !missed || LAST_REPORTED_MISS.load(Ordering::Relaxed) == info.dwTime {
+            return false;
+        }
+        // Input into an elevated window or on the secure desktop never
+        // reaches the hooks of a recorder that is not elevated; those are
+        // stored as their own gaps, not as a lost listener.
+        let foreground = self.foreground();
+        let blocked = match foreground {
+            None => true,
+            Some(info) => info.elevated == Some(true) && !self.self_elevated(),
+        };
+        LAST_REPORTED_MISS.store(info.dwTime, Ordering::Relaxed);
+        !blocked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_messages_decode_with_wheel_delta() {
+        assert_eq!(
+            mouse_kind(WM_LBUTTONDOWN, 0),
+            Some(RawKind::MouseDown(Button::Left))
+        );
+        assert_eq!(
+            mouse_kind(WM_XBUTTONUP, 2 << 16),
+            Some(RawKind::MouseUp(Button::X2))
+        );
+        assert_eq!(
+            mouse_kind(WM_MOUSEWHEEL, (-120i16 as u16 as u32) << 16),
+            Some(RawKind::Wheel {
+                delta: -120,
+                horizontal: false
+            })
+        );
+        assert_eq!(mouse_kind(WM_KEYDOWN, 0), None);
+    }
+
+    #[test]
+    fn only_tagged_injected_input_is_the_drivers() {
+        assert_eq!(origin(false, DRIVER_INPUT_TAG), Origin::Hardware);
+        assert_eq!(origin(true, DRIVER_INPUT_TAG), Origin::Driver);
+        assert_eq!(origin(true, 0), Origin::Injected);
+    }
+}
