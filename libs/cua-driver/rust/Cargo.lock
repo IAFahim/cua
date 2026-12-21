@@ -1324,7 +1324,6 @@ dependencies = [
  "anyhow",
  "ctrlc",
  "cua-driver-core",
- "platform-windows",
  "rusqlite",
  "serde",
  "serde_json",

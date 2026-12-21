@@ -24,16 +24,20 @@ sha2 = { workspace = true }
 # system library is needed on Windows.
 rusqlite = { version = "0.37", features = ["bundled"] }
 ctrlc = "3.4"
-cua-driver-core = { path = "../cua-driver-core" }
+# Without its default features: they pull in regorus, whose MSVC build needs
+# Visual Studio's optional Spectre-mitigated libraries. The recorder only uses
+# the ffmpeg lookup and the process helper.
+cua-driver-core = { path = "../cua-driver-core", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-platform-windows = { path = "../platform-windows" }
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",

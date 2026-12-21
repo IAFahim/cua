@@ -13,8 +13,13 @@ workspace `Cargo.toml`):
 | --- | --- |
 | Desktop-wide `WH_MOUSE_LL` / `WH_KEYBOARD_LL`, device vs driver vs injected input, target window | trycua/cua#8618 |
 | Grouping into clicks, drags, scrolls, shortcuts and redacted typing | trycua/cua#7475 |
-| Tree walk (`platform_windows::uia::walk_tree_budgeted`), ffmpeg capture args, `ManagedChild` | current `main` |
-| Hook hand-off, UIA worker, SQLite, segmented video clock, gaps | new |
+| ffmpeg capture args and lookup, `ManagedChild`, control-type names, DPI setup | current `main` |
+| Hook hand-off, UIA worker and cached tree walk, SQLite, segmented video clock, gaps | new |
+
+The crate uses `cua-driver-core` without its default features and does not
+depend on `platform-windows`, so it builds with a plain Visual Studio Build
+Tools install. The full driver needs the optional Spectre-mitigated libraries,
+because `regorus` asks for them.
 
 ## Use
 
@@ -55,7 +60,9 @@ ffmpeg segment muxer (clock, finished pieces) ┘
   is stored.
 - On mouse down the worker asks for the control under the point at once
   (before the app reacts), plus the window's tree at most once a second per
-  window. Identical trees are stored once (SHA-256, zstd).
+  window. The tree is the window's control view, read with UI Automation
+  caching (one request where the app allows it), bounded to 5000 nodes,
+  depth 25 and two seconds. Identical trees are stored once (SHA-256, zstd).
 - Video: ffmpeg's segment muxer writes `video/session_N/seg_00000.mp4` ...
   and lists each finished piece. The video's start is ffmpeg's own first
   frame stamp (`gdigrab` and `x11grab` stamp frames with wall-clock time), not

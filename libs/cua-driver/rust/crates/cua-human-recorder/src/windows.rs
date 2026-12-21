@@ -38,9 +38,18 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationValuePattern,
-    UIA_ValuePatternId,
+    TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_HelpTextPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_PROPERTY_ID,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetLastInputInfo, ToUnicodeEx, HKL,
     LASTINPUTINFO,
@@ -118,6 +127,20 @@ pub fn origin(injected: bool, extra_info: usize) -> Origin {
         (true, DRIVER_INPUT_TAG) => Origin::Driver,
         (true, _) => Origin::Injected,
     }
+}
+
+/// Per-monitor DPI awareness for one thread, so its coordinates are physical
+/// pixels like the video's (as `platform_windows::dpi` does for the driver).
+fn use_physical_pixels_on_this_thread() -> Result<(), String> {
+    let previous =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if previous.0.is_null() {
+        return Err(format!(
+            "SetThreadDpiAwarenessContext failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 // ── Hooks ────────────────────────────────────────────────────────────────
@@ -314,7 +337,7 @@ fn start_hooks(sink: InputSink) -> anyhow::Result<Box<dyn InputHandle>> {
     let thread = std::thread::Builder::new()
         .name("cua-recorder-hooks".into())
         .spawn(move || {
-            if let Err(error) = platform_windows::dpi::use_per_monitor_v2_for_current_thread() {
+            if let Err(error) = use_physical_pixels_on_this_thread() {
                 let _ = ready.send(Err(error));
                 return;
             }
@@ -546,69 +569,161 @@ fn focused_is_password() -> Option<bool> {
     }
 }
 
-/// The driver's own tree walk (`platform_windows::uia`), bounded in time
-/// and size, stored in the recorder's format.
-fn window_tree(window: WindowRef, keep_text: bool) -> Result<TreeSnapshot, String> {
-    use cua_driver_core::walk_budget::WalkBudget;
-    let mut budget = WalkBudget::new(2000, platform_windows::uia::DEFAULT_MAX_TOTAL_ELEMENTS);
-    let result = platform_windows::uia::walk_tree_budgeted(
-        window.hwnd,
-        None,
-        platform_windows::uia::DEFAULT_MAX_DEPTH,
-        &mut budget,
-    );
-    if result.nodes.is_empty() {
-        return Err(result.tree_markdown);
-    }
-    let nodes: Vec<Node> = result
-        .nodes
-        .iter()
-        .map(|n| Node {
-            element_index: n.element_index,
-            parent_element_index: n.parent_element_index,
-            depth: n.depth,
-            control_type: n.control_type.clone(),
-            name: n.name.clone(),
-            value: n.value.clone(),
-            automation_id: n.automation_id.clone(),
-            help_text: n.help_text.clone(),
-            actions: n.actions.clone(),
-            enabled: n.enabled,
-            selected: n.selected,
-            is_password: n.is_password,
-            rect: n.rect.map(|(l, t, r, b)| [l, t, r, b]),
-            in_web_content: n.in_web_content,
-        })
-        .collect();
-    let complete = result.elements_complete;
-    release_nodes(result.nodes);
-    let info = window_info(HWND(window.hwnd as *mut _));
-    Ok(TreeSnapshot {
-        json: tree::tree_json(
-            nodes,
-            complete,
-            keep_text,
-            serde_json::to_value(info).unwrap_or_default(),
-        ),
-        complete,
-    })
+/// Properties read for every node of a tree, in one cross-process request
+/// per window where the app allows it.
+const TREE_PROPERTIES: [UIA_PROPERTY_ID; 13] = [
+    UIA_ControlTypePropertyId,
+    UIA_NamePropertyId,
+    UIA_AutomationIdPropertyId,
+    UIA_HelpTextPropertyId,
+    UIA_BoundingRectanglePropertyId,
+    UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_IsOffscreenPropertyId,
+    UIA_ValueValuePropertyId,
+    UIA_SelectionItemIsSelectedPropertyId,
+    UIA_ToggleToggleStatePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId,
+    UIA_IsExpandCollapsePatternAvailablePropertyId,
+];
+
+const TREE_MAX_NODES: usize = 5000;
+const TREE_MAX_DEPTH: usize = 25;
+const TREE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2000);
+
+struct Walk {
+    nodes: Vec<Node>,
+    deadline: std::time::Instant,
+    complete: bool,
+    /// The whole subtree came in one request, so children are cached.
+    cached_subtree: bool,
+    request: windows::Win32::UI::Accessibility::IUIAutomationCacheRequest,
 }
 
-/// The walk hands back retained COM pointers; release them as the driver's
-/// own `release_walk_nodes` does.
-fn release_nodes(nodes: Vec<platform_windows::uia::UiaNode>) {
-    use windows::Win32::UI::Accessibility::IAccessible;
-    for node in nodes {
-        if node.element_ptr == 0 {
-            continue;
+fn cached_string(e: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<String> {
+    let v = unsafe { e.GetCachedPropertyValue(id) }.ok()?;
+    BSTR::try_from(&v)
+        .ok()
+        .map(|b| b.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn cached_bool(e: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<bool> {
+    let v = unsafe { e.GetCachedPropertyValue(id) }.ok()?;
+    bool::try_from(&v).ok()
+}
+
+fn walk_node(walk: &mut Walk, e: &IUIAutomationElement, depth: usize, parent: Option<usize>) {
+    if walk.nodes.len() >= TREE_MAX_NODES || std::time::Instant::now() > walk.deadline {
+        walk.complete = false;
+        return;
+    }
+    let index = walk.nodes.len();
+    let control_type = unsafe { e.CachedControlType() }.map(|c| c.0).unwrap_or(0);
+    let rect = unsafe { e.CachedBoundingRectangle() }
+        .ok()
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+        .map(|r| [r.left, r.top, r.right, r.bottom]);
+    let toggled = unsafe { e.GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId) }
+        .ok()
+        .and_then(|v| i32::try_from(&v).ok())
+        .map(|state| state == 1);
+    let mut actions = Vec::new();
+    if cached_bool(e, UIA_IsInvokePatternAvailablePropertyId) == Some(true) {
+        actions.push("invoke".to_owned());
+    }
+    if toggled.is_some() {
+        actions.push("toggle".to_owned());
+    }
+    if cached_bool(e, UIA_IsExpandCollapsePatternAvailablePropertyId) == Some(true) {
+        actions.push("expand".to_owned());
+    }
+    walk.nodes.push(Node {
+        element_index: Some(index),
+        parent_element_index: parent,
+        depth,
+        control_type: tree::control_type_name(control_type).to_owned(),
+        name: cached_string(e, UIA_NamePropertyId),
+        value: cached_string(e, UIA_ValueValuePropertyId),
+        automation_id: cached_string(e, UIA_AutomationIdPropertyId),
+        help_text: cached_string(e, UIA_HelpTextPropertyId),
+        actions,
+        enabled: cached_bool(e, UIA_IsEnabledPropertyId),
+        selected: cached_bool(e, UIA_SelectionItemIsSelectedPropertyId).or(toggled),
+        is_password: cached_bool(e, UIA_IsPasswordPropertyId),
+        rect,
+        in_web_content: false,
+    });
+    if depth + 1 > TREE_MAX_DEPTH {
+        walk.complete = false;
+        return;
+    }
+    // A subtree fetched in one request carries its children; otherwise ask
+    // for each node's children, one request per node.
+    let children = if walk.cached_subtree {
+        unsafe { e.GetCachedChildren() }
+    } else {
+        unsafe { e.BuildUpdatedCache(&walk.request) }.and_then(|c| unsafe { c.GetCachedChildren() })
+    };
+    let Ok(children) = children else {
+        return;
+    };
+    let count = unsafe { children.Length() }.unwrap_or(0);
+    for i in 0..count {
+        if let Ok(child) = unsafe { children.GetElement(i) } {
+            walk_node(walk, &child, depth + 1, Some(index));
         }
-        unsafe {
-            if node.msaa_role.is_some() {
-                drop(IAccessible::from_raw(node.element_ptr as *mut _));
-            } else {
-                drop(IUIAutomationElement::from_raw(node.element_ptr as *mut _));
+    }
+}
+
+/// A window's control-view tree, read with UI Automation caching, bounded to
+/// 5000 nodes, depth 25 and two seconds. Shaped like the driver's tree.
+fn window_tree(window: WindowRef, keep_text: bool) -> Result<TreeSnapshot, String> {
+    let uia = uia()?;
+    let started = std::time::Instant::now();
+    unsafe {
+        let root = uia
+            .ElementFromHandle(HWND(window.hwnd as *mut _))
+            .map_err(|e| format!("ElementFromHandle: {e}"))?;
+        let request = uia.CreateCacheRequest().map_err(|e| e.to_string())?;
+        for id in TREE_PROPERTIES {
+            let _ = request.AddProperty(id);
+        }
+        if let Ok(condition) = uia.ControlViewCondition() {
+            let _ = request.SetTreeFilter(&condition);
+        }
+        let _ = request.SetTreeScope(TreeScope_Subtree);
+        let (top, cached_subtree) = match root.BuildUpdatedCache(&request) {
+            Ok(top) => (top, true),
+            Err(_) => {
+                // Too big or too slow in one go: node by node instead.
+                let _ = request.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0));
+                (
+                    root.BuildUpdatedCache(&request)
+                        .map_err(|e| format!("BuildUpdatedCache: {e}"))?,
+                    false,
+                )
             }
-        }
+        };
+        let mut walk = Walk {
+            nodes: Vec::new(),
+            deadline: started + TREE_BUDGET,
+            complete: true,
+            cached_subtree,
+            request,
+        };
+        walk_node(&mut walk, &top, 0, None);
+        let info = window_info(HWND(window.hwnd as *mut _));
+        let complete = walk.complete;
+        Ok(TreeSnapshot {
+            json: tree::tree_json(
+                walk.nodes,
+                complete,
+                keep_text,
+                serde_json::to_value(info).unwrap_or_default(),
+            ),
+            complete,
+        })
     }
 }
 
@@ -748,7 +863,7 @@ impl Platform for WindowsPlatform {
     }
 
     fn init_worker_thread(&self) {
-        let _ = platform_windows::dpi::use_per_monitor_v2_for_current_thread();
+        let _ = use_physical_pixels_on_this_thread();
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     }
 

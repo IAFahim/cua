@@ -5,7 +5,11 @@
 # then prints a Markdown report to paste into the GitHub issue that asked
 # for the run.
 #
-#   powershell -ExecutionPolicy Bypass -File libs\cua-driver\rust\crates\cua-human-recorder\scripts\windows-check.ps1 [-Mode auto|human] [-Seconds 45]
+#   powershell -ExecutionPolicy Bypass -File libs\cua-driver\rust\crates\cua-human-recorder\scripts\windows-check.ps1 [-Run N] [-Mode auto|human] [-Seconds 45]
+#
+# The report is also saved as $Out\report.md (default %TEMP%\cua-recorder-check\report.md),
+# whether the run passes or fails. Post it as-is: it starts with the
+# <!-- windows-result: N --> marker when -Run N is given.
 #
 # auto:  drives Notepad with injected input (SendInput) while recording with
 #        --include-injected. Checks the whole pipeline; it cannot prove that
@@ -16,6 +20,7 @@
 # interactive desktop session (not a service, not a locked screen).
 
 param(
+    [int] $Run = 0,
     [ValidateSet("auto", "human")] [string] $Mode = "auto",
     [int] $Seconds = 45,
     [string] $Out = "$env:TEMP\cua-recorder-check"
@@ -25,6 +30,18 @@ $ErrorActionPreference = "Continue"
 $root = Resolve-Path "$PSScriptRoot\..\..\.."   # libs\cua-driver\rust
 $report = New-Object System.Collections.Generic.List[string]
 function Note($line) { $report.Add($line); Write-Host $line }
+# Run a native command and capture stdout and stderr as plain text, without
+# PowerShell turning stderr lines into error records.
+function Native($command) {
+    $text = cmd /c "$command 2>&1" | Out-String
+    return @{ Text = $text; Ok = ($LASTEXITCODE -eq 0) }
+}
+function Finish($code) {
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    $report -join "`n" | Set-Content -Encoding utf8 "$Out\report.md"
+    Write-Host "Report saved to $Out\report.md"
+    exit $code
+}
 function Block($title, $text) { Note "<details><summary>$title</summary>`n`n``````text`n$text`n```````n</details>`n" }
 
 # The workspace's cua-driver crate depends on two crates in libs\cua, and
@@ -39,6 +56,7 @@ if ($top -and -not (Test-Path (Join-Path $top "libs\cua\crates\cua-telemetry\Car
 }
 
 $commit = (git -C $root rev-parse --short HEAD) 2>$null
+if ($Run -gt 0) { Note "<!-- windows-result: $Run -->" }
 Note "## cua-human-recorder Windows check ($Mode)"
 Note ""
 Note "- Commit: $commit"
@@ -49,14 +67,17 @@ Note "- ffmpeg: $((Get-Command ffmpeg -ErrorAction SilentlyContinue).Source)"
 Note ""
 
 Push-Location $root
-$build = cargo build --release -p cua-human-recorder 2>&1 | Out-String
-$buildOk = $LASTEXITCODE -eq 0
-Note "- Build: $(if ($buildOk) { 'PASS' } else { 'FAIL' })"
-if (-not $buildOk) { Block "build output" ($build.Substring([Math]::Max(0, $build.Length - 6000))); Pop-Location; $report -join "`n"; exit 1 }
+$build = Native "cargo build --release -p cua-human-recorder"
+Note "- Build: $(if ($build.Ok) { 'PASS' } else { 'FAIL' })"
+if (-not $build.Ok) {
+    Block "build output (tail)" ($build.Text.Substring([Math]::Max(0, $build.Text.Length - 6000)))
+    Pop-Location
+    Finish 1
+}
 
-$tests = cargo test -p cua-human-recorder 2>&1 | Out-String
-Note "- Tests: $(if ($LASTEXITCODE -eq 0) { 'PASS' } else { 'FAIL' })"
-Block "test summary" (($tests -split "`n" | Select-String "test result|FAILED|panicked|error") -join "`n")
+$tests = Native "cargo test -p cua-human-recorder"
+Note "- Tests: $(if ($tests.Ok) { 'PASS' } else { 'FAIL' })"
+Block "test summary" (($tests.Text -split "`n" | Select-String "test result|FAILED|panicked|error\[|error:") -join "`n")
 Pop-Location
 
 $exe = Join-Path $root "target\release\cua-human-recorder.exe"
@@ -137,4 +158,4 @@ if ($first -and $first.video) {
 }
 Note ""
 Note "Report ends."
-$report -join "`n" | Set-Content "$Out\report.md"
+Finish 0
