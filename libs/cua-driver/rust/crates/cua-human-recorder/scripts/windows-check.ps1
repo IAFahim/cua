@@ -27,6 +27,17 @@ $report = New-Object System.Collections.Generic.List[string]
 function Note($line) { $report.Add($line); Write-Host $line }
 function Block($title, $text) { Note "<details><summary>$title</summary>`n`n``````text`n$text`n```````n</details>`n" }
 
+# The workspace's cua-driver crate depends on two crates in libs\cua, and
+# Cargo loads every member's dependencies even to build one crate. A sparse
+# checkout of libs\cua-driver alone cannot build, so add libs\cua to it.
+$top = (git -C $root rev-parse --show-toplevel) 2>$null
+if ($top -and -not (Test-Path (Join-Path $top "libs\cua\crates\cua-telemetry\Cargo.toml"))) {
+    if ((git -C $top config --get core.sparseCheckout) -eq "true") {
+        git -C $top sparse-checkout add libs/cua 2>&1 | Out-Null
+        Write-Host "Added libs/cua to the sparse checkout"
+    }
+}
+
 $commit = (git -C $root rev-parse --short HEAD) 2>$null
 Note "## cua-human-recorder Windows check ($Mode)"
 Note ""
