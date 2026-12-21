@@ -118,6 +118,9 @@ pub struct Summary {
     pub trees_seen: i64,
     pub trees_stored: i64,
     pub gaps: i64,
+    /// Each stored gap: what could not be seen, when (seconds into the
+    /// session) and for how long.
+    pub gap_list: Vec<serde_json::Value>,
     pub video_segments: i64,
     pub dropped_inputs: u64,
     pub skipped_lookups: u64,
@@ -354,6 +357,21 @@ pub fn summarize(db: &Path, session_id: i64) -> Result<Summary> {
             |row| row.get(0),
         )?)
     };
+    let gap_list: Vec<serde_json::Value> = conn
+            .prepare(
+                "SELECT kind, t_start_us, t_end_us, detail FROM gaps WHERE session_id = ?1 ORDER BY t_start_us",
+            )?
+            .query_map([session_id], |row| {
+                let start: i64 = row.get(1)?;
+                let end: Option<i64> = row.get(2)?;
+                Ok(serde_json::json!({
+                    "kind": row.get::<_, String>(0)?,
+                    "at_s": start as f64 / 1e6,
+                    "seconds": end.map(|e| (e - start) as f64 / 1e6),
+                    "detail": row.get::<_, Option<String>>(3)?,
+                }))
+            })?
+            .collect::<Result<_, _>>()?;
     Ok(Summary {
         session_id,
         raw_events: count("SELECT count(*) FROM raw_events WHERE session_id = ?1")?,
@@ -369,6 +387,7 @@ pub fn summarize(db: &Path, session_id: i64) -> Result<Summary> {
             "SELECT count(DISTINCT tree_id) FROM tree_snapshots WHERE session_id = ?1 AND tree_id IS NOT NULL",
         )?,
         gaps: count("SELECT count(*) FROM gaps WHERE session_id = ?1")?,
+        gap_list,
         video_segments: count("SELECT count(*) FROM video_segments WHERE session_id = ?1")?,
         screen: conn
             .query_row("SELECT screen_json FROM sessions WHERE id = ?1", [session_id], |row| {

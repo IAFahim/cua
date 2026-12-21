@@ -15,13 +15,15 @@
 #        --include-injected. Checks the whole pipeline; it cannot prove that
 #        real device input is seen, because injected input is marked as such.
 # human: records for -Seconds while a person uses the PC. Proves real input.
+# status: records nothing; reports the summary (with its gaps) of the last
+#         recording left in -Out by an earlier run.
 #
 # Needs: Rust (rustup, MSVC toolchain), ffmpeg and ffprobe on PATH, and an
 # interactive desktop session (not a service, not a locked screen).
 
 param(
     [int] $Run = 0,
-    [ValidateSet("auto", "human")] [string] $Mode = "auto",
+    [ValidateSet("auto", "human", "status")] [string] $Mode = "auto",
     [int] $Seconds = 45,
     [string] $Out = "$env:TEMP\cua-recorder-check"
 )
@@ -82,6 +84,13 @@ Block "test summary" (($tests.Text -split "`n" | Select-String "test result|FAIL
 Pop-Location
 
 $exe = Join-Path $root "target\release\cua-human-recorder.exe"
+if ($Mode -eq "status") {
+    $status = & $exe status --out $Out | Out-String
+    Block "summary of the last recording in $Out" $status
+    Note ""
+    Note "Report ends."
+    Finish 0
+}
 Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
 $recArgs = @("record", "--out", $Out, "--duration", "$($Seconds)s")
 if ($Mode -eq "auto") { $recArgs += "--include-injected" }
