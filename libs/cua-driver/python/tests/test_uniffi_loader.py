@@ -127,7 +127,7 @@ while True:
             if request["method"] == "metadata":
                 result = {
                     "driver_version": "0.10.0",
-                    "contract_version": "0.9.0",
+                    "contract_version": "0.12.0",
                     "tools_list_schema_version": "1",
                     "capability_version": "1",
                     "mcp_protocol_version": "2025-06-18",
@@ -181,12 +181,9 @@ except FileNotFoundError:
             ClickButton,
             ClickInput,
             CuaDriver,
-            StatePredicate,
+            GetDesktopStateInput,
             ParseVisualRegionsInput,
             ParseVisualRegionsOptions,
-            VerificationStatus,
-            VerifyStateInput,
-            WindowPredicate,
         )
 
         self.assertFalse(hasattr(cua_driver, "AsyncCuaDriver"))
@@ -210,7 +207,7 @@ except FileNotFoundError:
                         if request["method"] == "metadata":
                             result = {
                                 "driver_version": "0.12.6",
-                                "contract_version": "0.9.0",
+                                "contract_version": "0.12.0",
                                 "tools_list_schema_version": "1",
                                 "capability_version": "1",
                                 "mcp_protocol_version": "2025-06-18",
@@ -219,14 +216,8 @@ except FileNotFoundError:
                             }
                         else:
                             captured.append(request)
-                            if request["name"] == "verify_state":
-                                structured = {
-                                    "status": "satisfied",
-                                    "stable": True,
-                                    "elapsed_ms": 12,
-                                    "samples": 2,
-                                    "predicates": [],
-                                }
+                            if request["name"] == "get_desktop_state":
+                                structured = {"screenshot_width": 2, "screenshot_height": 2}
                             elif request["name"] == "parse_visual_regions":
                                 structured = {
                                     "schema": "cua.visual_regions_v1",
@@ -282,34 +273,24 @@ except FileNotFoundError:
                 "list_sessions",
                 "end_session",
                 "get_desktop_state",
-                "get_screen_size",
-                "get_cursor_position",
-                "move_cursor",
+                "set_agent_cursor",
+                "get_agent_cursor_state",
                 "click",
+                "hover",
                 "drag",
                 "scroll",
                 "type_text",
                 "press_key",
-                "hotkey",
-                "verify_state",
                 "parse_visual_regions",
             }
             self.assertTrue(all(hasattr(driver, name) for name in expected_methods))
-            verification_result = asyncio.run(
-                driver.verify_state(
-                    VerifyStateInput(
-                        pid=123,
-                        window_id=456,
-                        expect=[
-                            StatePredicate(
-                                window=WindowPredicate(exists=True, bounds=None),
-                                element=None,
-                            )
-                        ],
+            desktop_result = asyncio.run(
+                driver.get_desktop_state(
+                    GetDesktopStateInput(
+                        metadata_only=None,
                         session="python-run",
-                        timeout_ms=0,
-                        stable_samples=1,
-                        include_screenshot=True,
+                        screenshot_out_file=None,
+                        max_image_dimension=1600,
                     )
                 )
             )
@@ -338,12 +319,10 @@ except FileNotFoundError:
             server.join(timeout=5)
             listener.close()
 
-        self.assertEqual(verification_result.text, "python ffi")
-        self.assertEqual(verification_result.images[0].mime_type, "image/png")
-        self.assertIsNone(verification_result.action)
-        self.assertEqual(
-            verification_result.verification.status, VerificationStatus.SATISFIED
-        )
+        self.assertEqual(desktop_result.text, "python ffi")
+        self.assertEqual(desktop_result.images[0].mime_type, "image/png")
+        self.assertIsNone(desktop_result.action)
+        self.assertEqual(json.loads(desktop_result.structured_json)["screenshot_width"], 2)
         self.assertEqual(action_result.effect, ActionEffect.UNVERIFIABLE)
         self.assertEqual(action_result.route, ActionRoute.GLOBAL_INPUT)
         self.assertFalse(hasattr(action_result, "verified"))
@@ -351,18 +330,9 @@ except FileNotFoundError:
             json.loads(visual_result.structured_json)["schema"],
             "cua.visual_regions_v1",
         )
-        self.assertEqual(captured[0]["name"], "verify_state")
+        self.assertEqual(captured[0]["name"], "get_desktop_state")
         self.assertEqual(
-            captured[0]["args"],
-            {
-                "pid": 123,
-                "window_id": 456,
-                "expect": [{"window": {"exists": True}}],
-                "session": "python-run",
-                "timeout_ms": 0,
-                "stable_samples": 1,
-                "include_screenshot": True,
-            },
+            captured[0]["args"], {"session": "python-run", "max_image_dimension": 1600}
         )
         self.assertEqual(captured[0]["client_kind"], "python_sdk")
         self.assertEqual(captured[1]["name"], "click")
@@ -383,6 +353,30 @@ except FileNotFoundError:
             captured[2]["args"],
             {"capture_id": "capture-123", "options": {}},
         )
+
+    def test_embedded_exclusion_and_lock_surface(self) -> None:
+        from cua_driver import (
+            ActiveContext, CaptureFilter, CuaDriver, ExcludedAppsPolicy,
+            ScreenLockState, ScreenLockStatus,
+        )
+
+        async def scenario() -> None:
+            self.assertEqual(CaptureFilter().include_window_ids, [])
+            policy = ExcludedAppsPolicy(password_managers=True)
+            driver = CuaDriver.create_with_excluded_apps(policy)
+            try:
+                state = await driver.screen_lock()
+                self.assertIsInstance(state, ScreenLockStatus)
+                self.assertEqual(state.screen_locked, state.state == ScreenLockState.LOCKED)
+                context = await driver.active_context()
+                self.assertIsInstance(context, ActiveContext)
+                if context.excluded or context.screen_locked:
+                    self.assertIsNone(context.window_title)
+                    self.assertIsNone(context.url_or_document)
+            finally:
+                await driver.shutdown()
+
+        asyncio.run(scenario())
 
     def test_generated_python_sdk_can_own_the_runtime_in_process(self) -> None:
         from cua_driver import CuaDriver, DriverExecutionMode

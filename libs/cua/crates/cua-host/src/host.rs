@@ -112,7 +112,7 @@ fn refused_saved_registration(id: &str, e: Error) -> Error {
         "the relay did not accept this computer's saved registration ({}): {reason} ({e}). \
          It was not registered as a new computer, so no duplicate is listed; fix that and \
          try again, or remove the computer from your account first.",
-        &id[..id.len().min(8)],
+        id.chars().take(8).collect::<String>(),
     );
     match e {
         Error::Unauthenticated(_) => Error::Unauthenticated(message),
@@ -212,12 +212,19 @@ pub struct RemovalAccount<'a> {
 }
 
 /// Options for [`Host::setup`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SetupOptions {
     /// Relay or direct.
     pub mode: HostMode,
-    /// Display name (default: the host name).
+    /// Display name for this computer (default: this computer's name, or its
+    /// current name when already set up). Changing an existing host's display
+    /// name requires `allow_rename` to be true.
     pub name: Option<String>,
+    /// Allow `name` to rename this computer when it is already set up with a
+    /// different display name (`cua host setup --rename`). Default off, so
+    /// running setup on the wrong computer with another host's name fails
+    /// instead of renaming it.
+    pub allow_rename: bool,
     /// Accounts (ids or emails) allowed besides the owner (relay mode).
     pub allow: Vec<String>,
     /// The driver binary; else `CUA_SPACESD_BIN`, a bundled one, or the
@@ -236,13 +243,15 @@ pub struct SetupOptions {
     /// before (an earlier choice, or an earlier version's default, is never
     /// changed by setting up again).
     pub provide_spaces: Option<bool>,
-    /// Provided Spaces at once (`None`: [`crate::provided::DEFAULT_MAX_SPACES`]).
+    /// Provided Spaces at once (0: no limit). `None` for this and the limits
+    /// below: what the machine already has when it was set up before, else
+    /// [`crate::provided::DEFAULT_MAX_SPACES`] and no other limit.
     pub max_spaces: Option<u32>,
-    /// Memory the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Memory the provided Spaces may use in total, in GB (0: no limit).
     pub max_memory_gb: Option<u32>,
-    /// Disk the provided Spaces may use in total, in GB (`None`/0: no limit).
+    /// Disk the provided Spaces may use in total, in GB (0: no limit).
     pub max_disk_gb: Option<u32>,
-    /// How long a provided Space may run, in minutes (`None`/0: no limit).
+    /// How long a provided Space may run, in minutes (0: no limit).
     pub max_run_minutes: Option<u32>,
     /// The `cua` CLI the driver starts the host's cua daemon with when it
     /// is not running (default: this executable when it is `cua`, else
@@ -279,6 +288,35 @@ pub struct SetupOptions {
     pub device_session: Option<String>,
 }
 
+impl std::fmt::Debug for SetupOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupOptions")
+            .field("mode", &self.mode)
+            .field("name", &self.name)
+            .field("allow_rename", &self.allow_rename)
+            .field("allow", &self.allow)
+            .field("driver_bin", &self.driver_bin)
+            .field("runner", &self.runner)
+            .field("share_desktop", &self.share_desktop)
+            .field("provide_spaces", &self.provide_spaces)
+            .field("max_spaces", &self.max_spaces)
+            .field("max_memory_gb", &self.max_memory_gb)
+            .field("max_disk_gb", &self.max_disk_gb)
+            .field("max_run_minutes", &self.max_run_minutes)
+            .field("cua_bin", &self.cua_bin)
+            .field("allow_any_address", &self.allow_any_address)
+            .field("static_relay", &self.static_relay)
+            .field("tailnet", &self.tailnet)
+            .field("download_first", &self.download_first)
+            .field("dedicated", &self.dedicated)
+            .field(
+                "device_session",
+                &self.device_session.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 /// A relay in static-token mode ([`SetupOptions::static_relay`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct StaticRelay {
@@ -303,6 +341,7 @@ impl SetupOptions {
         Self {
             mode: HostMode::Relay { url: url.into() },
             name: None,
+            allow_rename: false,
             allow: vec![],
             driver_bin: None,
             runner: RunnerKind::Auto,
@@ -333,6 +372,7 @@ impl SetupOptions {
         Self {
             mode: HostMode::Direct { listen },
             name: None,
+            allow_rename: false,
             allow: vec![],
             driver_bin: None,
             runner: RunnerKind::Auto,
@@ -445,6 +485,39 @@ pub struct HostPolicy {
     /// (CUA-2602). Written by the cua daemon; read by cua-spacesd.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<ShareEdgeJoin>,
+}
+
+impl HostPolicy {
+    /// This new policy with what setting up again does not change: the limits
+    /// of the machine's `earlier` policy, unless `opts` names others, and its
+    /// owner's share links and edges.
+    fn keeping(mut self, earlier: Option<&HostPolicy>, opts: &SetupOptions) -> Self {
+        if let Some(e) = earlier {
+            self.max_spaces = e.max_spaces;
+            self.max_macos_vms = e.max_macos_vms;
+            self.max_memory_gb = e.max_memory_gb;
+            self.max_disk_gb = e.max_disk_gb;
+            self.max_run_minutes = e.max_run_minutes;
+            if e.owner == self.owner {
+                self.edges = e.edges.clone();
+                if e.shares {
+                    self.shares = true;
+                    self.shares_gateway = self.shares_gateway.or(e.shares_gateway.clone());
+                }
+            }
+        }
+        for (limit, asked) in [
+            (&mut self.max_spaces, opts.max_spaces),
+            (&mut self.max_memory_gb, opts.max_memory_gb),
+            (&mut self.max_disk_gb, opts.max_disk_gb),
+            (&mut self.max_run_minutes, opts.max_run_minutes),
+        ] {
+            if let Some(asked) = asked {
+                *limit = asked;
+            }
+        }
+        self
+    }
 }
 
 /// One share edge to join (see [`HostPolicy::edges`]).
@@ -1273,6 +1346,8 @@ pub struct Host {
     /// The old LaunchAgent (tests; else [`service::Launchd`]).
     legacy: Option<Arc<dyn LegacyService>>,
     verify: VerifyTiming,
+    /// Optional `(start_wait, settle)` override for `confirm_running` (tests).
+    confirm_timing: Option<(std::time::Duration, std::time::Duration)>,
     /// Whether setup waits for the relay to report this machine online
     /// (`None`: yes, except under the test runner).
     online_check: Option<bool>,
@@ -1297,6 +1372,7 @@ impl Host {
             helper: None,
             legacy: None,
             verify: VerifyTiming::default(),
+            confirm_timing: None,
             online_check: None,
         }
     }
@@ -1326,6 +1402,16 @@ impl Host {
     /// How long a moved host service has to prove itself (tests).
     pub fn with_verify_timing(mut self, timing: VerifyTiming) -> Self {
         self.verify = timing;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_confirm_timing(
+        mut self,
+        start_wait: std::time::Duration,
+        settle: std::time::Duration,
+    ) -> Self {
+        self.confirm_timing = Some((start_wait, settle));
         self
     }
 
@@ -1658,6 +1744,17 @@ impl Host {
         }
     }
 
+    /// Refuses an explicit `requested` display name that differs from this
+    /// computer's stored host name when `allow_rename` is false.
+    ///
+    /// Runs before sign-in, pairing-code redemption, driver download or
+    /// service changes, so passing another host's `--name` on an already
+    /// configured computer stops without modifying anything.
+    pub fn check_rename(&self, requested: Option<&str>, allow_rename: bool) -> Result<()> {
+        let existing = self.config()?;
+        check_rename_against(existing.as_ref(), requested, allow_rename)
+    }
+
     async fn setup_steps(
         &self,
         opts: SetupOptions,
@@ -1665,6 +1762,13 @@ impl Host {
         stage: &mut SetupStage,
         progress: &mut SetupProgress,
     ) -> Result<HostStatus> {
+        let existing = self.config()?;
+        let requested_name = opts
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        check_rename_against(existing.as_ref(), requested_name, opts.allow_rename)?;
         let runner = match (&self.manager, opts.runner) {
             (_, RunnerKind::Auto) if self.helper.is_some() => RunnerKind::AppHelper,
             (Some(m), _) => m.kind(),
@@ -1687,10 +1791,14 @@ impl Host {
             ),
             _ => None,
         };
-        let name = opts
-            .name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
+        let name = requested_name
+            .map(str::to_string)
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|c| c.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+            })
             .unwrap_or_else(friendly_name);
         let provide_spaces = self.resolve_provide_spaces(&opts);
         if !opts.share_desktop && !provide_spaces {
@@ -1758,6 +1866,9 @@ impl Host {
             install_driver(opts.driver_bin.as_deref(), &config.driver_bin).await?;
             check_libraries(&config.driver_bin)?;
         }
+        // What `cua host config` and the daemon set on this machine before (a
+        // policy that cannot be read is replaced by a new one).
+        let earlier = self.policy().ok().flatten();
         match &opts.mode {
             HostMode::Relay { url } => {
                 let relay = RelayClient::new(url)?;
@@ -1807,13 +1918,11 @@ impl Host {
                         sharing: true,
                         share_desktop: opts.share_desktop,
                         provide_spaces,
-                        max_spaces: opts
-                            .max_spaces
-                            .unwrap_or(crate::provided::DEFAULT_MAX_SPACES),
+                        max_spaces: crate::provided::DEFAULT_MAX_SPACES,
                         max_macos_vms: crate::provided::MACOS_VM_LICENSE_LIMIT,
-                        max_memory_gb: opts.max_memory_gb.unwrap_or(0),
-                        max_disk_gb: opts.max_disk_gb.unwrap_or(0),
-                        max_run_minutes: opts.max_run_minutes.unwrap_or(0),
+                        max_memory_gb: 0,
+                        max_disk_gb: 0,
+                        max_run_minutes: 0,
                         spaces_daemon: Some(self.spaces_daemon(opts.cua_bin.as_deref())),
                         direct: None,
                         tailnet_identity: false,
@@ -1821,7 +1930,8 @@ impl Host {
                         shares: true,
                         shares_gateway: Some(self.shares_gateway()),
                         edges: Vec::new(),
-                    },
+                    }
+                    .keeping(earlier.as_ref(), &opts),
                 )?;
                 // Leftovers of earlier removals the relay missed go now (this
                 // one is live and is never touched), so re-enabling cannot
@@ -1852,12 +1962,7 @@ impl Host {
                 policy.share_desktop = opts.share_desktop;
                 policy.provide_spaces = provide_spaces;
                 policy.dedicated = opts.dedicated;
-                if let Some(m) = opts.max_spaces {
-                    policy.max_spaces = m;
-                }
-                policy.max_memory_gb = opts.max_memory_gb.unwrap_or(0);
-                policy.max_disk_gb = opts.max_disk_gb.unwrap_or(0);
-                policy.max_run_minutes = opts.max_run_minutes.unwrap_or(0);
+                policy = policy.keeping(earlier.as_ref(), &opts);
                 if opts.tailnet {
                     // The tailnet's identity: this machine's tailnet user
                     // owns it, `--allow` names other tailnet users.
@@ -1901,11 +2006,7 @@ impl Host {
         write_json(&self.paths.config(), &config)?;
         manager.install(&self.service_spec(&config))?;
         progress.service = Some(runner);
-        manager.start()?;
-        if let Err(e) = confirm_running(manager.as_ref(), &self.paths.log()).await {
-            let _ = manager.stop();
-            return Err(e);
-        }
+        start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
         // "Added" means online for the user's other devices (CUA-3513): a
         // service that runs but never reaches the relay is not added.
         let online_check = self.online_check.unwrap_or(manager.state().kind != "fake");
@@ -2318,7 +2419,7 @@ impl Host {
             let manager = self.manager_for_config(&config);
             manager.install(&self.service_spec(&config))?;
             if config.sharing {
-                manager.start()?;
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
             }
         }
         if nothing && config.sharing {
@@ -2527,20 +2628,24 @@ impl Host {
     /// stops the service.
     pub async fn stop_sharing(&self) -> Result<HostStatus> {
         let mut config = self.require_config()?;
-        match (&config.relay_url, &config.machine_id) {
+        match (config.relay_url.clone(), config.machine_id.clone()) {
             (Some(url), Some(id)) => {
                 // The local policy first: even if the relay is unreachable the
                 // driver refuses relayed clients from now on.
                 self.set_policy_sharing(false)?;
+                // And the owner's choice, which a later sign-in brings
+                // sharing back from: a stop the relay missed is still a stop.
+                config.sharing = false;
+                write_json(&self.paths.config(), &config)?;
                 let token = read_secret(&self.paths.machine_token())?;
-                RelayClient::new(url)?.stop_sharing(&token, id).await?;
+                RelayClient::new(&url)?.stop_sharing(&token, &id).await?;
             }
             _ => {
                 self.manager_for_config(&config).stop()?;
+                config.sharing = false;
+                write_json(&self.paths.config(), &config)?;
             }
         }
-        config.sharing = false;
-        write_json(&self.paths.config(), &config)?;
         self.status().await
     }
 
@@ -2557,6 +2662,8 @@ impl Host {
         }
         match (&config.relay_url, &config.machine_id) {
             (Some(url), Some(id)) => {
+                let was_sharing = config.sharing;
+                let was_policy_sharing = self.policy()?.map(|p| p.sharing);
                 let token = read_secret(&self.paths.machine_token())?;
                 RelayClient::new(url)?.start_sharing(&token, id).await?;
                 self.set_policy_sharing(true)?;
@@ -2567,12 +2674,31 @@ impl Host {
                 // went down (a failed start) is started again here.
                 let manager = self.manager_for_config(&config);
                 if !manager.state().running {
-                    manager.install(&self.service_spec(&config))?;
-                    manager.start()?;
+                    let result = match manager.install(&self.service_spec(&config)) {
+                        Ok(()) => {
+                            start_and_confirm(
+                                manager.as_ref(),
+                                &self.paths.log(),
+                                self.confirm_timing,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        if was_policy_sharing == Some(false) {
+                            let _ = self.set_policy_sharing(false);
+                        }
+                        if !was_sharing && let Ok(relay) = RelayClient::new(url) {
+                            let _ = relay.stop_sharing(&token, id).await;
+                        }
+                        return Err(e);
+                    }
                 }
             }
             _ => {
-                self.manager_for_config(&config).start()?;
+                let manager = self.manager_for_config(&config);
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
             }
         }
         config.sharing = true;
@@ -2649,10 +2775,13 @@ impl Host {
             RelayClient::new(url)?.stop_sharing(&token, id).await?;
         }
         let manager = self.manager_for_config(&config);
-        if let Err(e) = manager
-            .install(&self.service_spec(&config))
-            .and_then(|()| manager.start())
-        {
+        let started = match manager.install(&self.service_spec(&config)) {
+            Ok(()) => {
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = started {
             // Still paused (and refusing clients), so the next sign-in
             // check tries again instead of finding a sharing host that is
             // not running.
@@ -2760,7 +2889,7 @@ impl Host {
         }
         let relay = RelayClient::new(&url)?;
         let token = tokens.access_token().await?;
-        let mut kept = self.registrations();
+        let mut kept = self.registrations()?;
         // The registration being left, kept for its account.
         if !policy.owner.is_empty()
             && let (Some(id), Ok(machine_token)) = (
@@ -2864,9 +2993,15 @@ impl Host {
         policy.owner_email = reg.machine.owner.email.clone();
         policy.allow = vec![];
         policy.viewers = vec![];
+        // The share edges are in the previous owner's cloud, joined with
+        // their tokens.
+        let edges = std::mem::take(&mut policy.edges);
         // Still paused (not sharing) until the service is up.
         policy.sharing = false;
         write_json(&self.paths.policy(), &policy)?;
+        for old in &edges {
+            let _ = std::fs::remove_file(&old.token_file);
+        }
         config.machine_id = Some(reg.machine.id.clone());
         write_json(&self.paths.config(), &config)?;
         // Committed: the active registration is not kept; the others are
@@ -2884,12 +3019,11 @@ impl Host {
     }
 
     /// The registrations of this computer under accounts that are not the
-    /// signed-in one (`<home>/host/registrations.json`, 0600).
-    fn registrations(&self) -> Registrations {
-        read_secret(&self.paths.dir.join(REGISTRATIONS_FILE))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    /// signed-in one (`<home>/host/registrations.json`, 0600). A file that
+    /// can't be read is an error, never none: saving over it would lose the
+    /// only tokens that can retire those computers.
+    fn registrations(&self) -> Result<Registrations> {
+        Ok(read_json(&self.paths.dir.join(REGISTRATIONS_FILE))?.unwrap_or_default())
     }
 
     fn save_registrations(&self, kept: &Registrations) -> Result<()> {
@@ -3434,7 +3568,15 @@ impl Host {
         // Its registrations under other accounts go too: nothing of this
         // computer stays listed anywhere.
         if let Some(url) = &config.relay_url {
-            for r in self.registrations().values() {
+            let kept = match self.registrations() {
+                // Uninstalling goes on without them.
+                Err(e) if uninstalling => {
+                    tracing::warn!("this computer's other registrations stay listed: {e}");
+                    Registrations::default()
+                }
+                kept => kept?,
+            };
+            for r in kept.values() {
                 want(url, &r.machine_id, r.machine_token.clone());
             }
         }
@@ -3473,11 +3615,15 @@ impl Host {
         self.paths.driver_data.join(PENDING_REMOVALS_FILE)
     }
 
+    fn try_pending_removals(&self) -> Result<Vec<PendingRemoval>> {
+        Ok(read_json(&self.pending_removals_path())?.unwrap_or_default())
+    }
+
     fn read_pending_removals(&self) -> Vec<PendingRemoval> {
-        read_json(&self.pending_removals_path())
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+        self.try_pending_removals().unwrap_or_else(|e| {
+            tracing::warn!("the pending relay removals can't be read: {e}");
+            Vec::new()
+        })
     }
 
     fn save_pending_removals(&self, pending: &[PendingRemoval]) -> Result<()> {
@@ -3492,26 +3638,37 @@ impl Host {
         write_json(&path, &pending)
     }
 
+    /// Reads, changes with `f` and saves the pending removals as one step in
+    /// this process, so a removal queued while others are being finished is
+    /// never written over. Neither is a file that can't be read.
+    fn update_pending_removals(&self, f: impl FnOnce(&mut Vec<PendingRemoval>)) -> Result<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.try_pending_removals()?;
+        f(&mut pending);
+        self.save_pending_removals(&pending)
+    }
+
     fn add_pending_removals(&self, targets: &[PendingRemoval]) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
         }
-        let mut pending = self.read_pending_removals();
-        for t in targets {
-            match pending
-                .iter_mut()
-                .find(|p| p.same(&t.relay_url, &t.machine_id))
-            {
-                // The newest token wins.
-                Some(p) => {
-                    if !t.machine_token.is_empty() {
-                        p.machine_token = t.machine_token.clone();
+        self.update_pending_removals(|pending| {
+            for t in targets {
+                match pending
+                    .iter_mut()
+                    .find(|p| p.same(&t.relay_url, &t.machine_id))
+                {
+                    // The newest token wins.
+                    Some(p) => {
+                        if !t.machine_token.is_empty() {
+                            p.machine_token = t.machine_token.clone();
+                        }
                     }
+                    None => pending.push(t.clone()),
                 }
-                None => pending.push(t.clone()),
             }
-        }
-        self.save_pending_removals(&pending)
+        })
     }
 
     /// The computers (relay URL, machine id) whose removal from a relay is
@@ -3549,33 +3706,40 @@ impl Host {
         account: Option<&RemovalAccount<'_>>,
         live: Option<(String, String)>,
     ) -> Vec<PendingRemoval> {
-        let pending = self.read_pending_removals();
-        if pending.is_empty() {
-            return pending;
-        }
-        let mut left = Vec::new();
-        for mut p in pending {
+        for p in self.read_pending_removals() {
             // Registered again since (setup reuses the id): it is live, not
             // a leftover.
-            if live.as_ref().is_some_and(|(url, id)| p.same(url, id)) {
-                continue;
+            let is_live = live.as_ref().is_some_and(|(url, id)| p.same(url, id));
+            let failed = if is_live {
+                None
+            } else {
+                p.try_delete(account).await.err().map(|e| e.to_string())
+            };
+            if let Some(e) = &failed {
+                tracing::warn!(machine = %p.machine_id, "relay removal still pending: {e}");
             }
-            match p.try_delete(account).await {
-                Ok(()) => {}
-                Err(e) => {
-                    tracing::warn!(machine = %p.machine_id, "relay removal still pending: {e}");
-                    p.last_error = Some(e.to_string());
-                    // A year of refusals is an answer: stop asking.
-                    if now_ms().saturating_sub(p.since_ms) < PENDING_REMOVAL_GIVE_UP_MS {
-                        left.push(p);
+            // A year of refusals is an answer: stop asking.
+            let give_up = now_ms().saturating_sub(p.since_ms) >= PENDING_REMOVAL_GIVE_UP_MS;
+            // Saved one by one, and only this one: others may be queued while
+            // the relay is asked, and the caller may stop waiting.
+            let saved = self.update_pending_removals(|pending| {
+                let queued = |q: &PendingRemoval| {
+                    q.same(&p.relay_url, &p.machine_id) && q.machine_token == p.machine_token
+                };
+                match failed {
+                    Some(e) if !give_up => {
+                        if let Some(q) = pending.iter_mut().find(|q| queued(q)) {
+                            q.last_error = Some(e);
+                        }
                     }
+                    _ => pending.retain(|q| !queued(q)),
                 }
+            });
+            if let Err(e) = saved {
+                tracing::warn!("could not save the pending relay removals: {e}");
             }
         }
-        if let Err(e) = self.save_pending_removals(&left) {
-            tracing::warn!("could not save the pending relay removals: {e}");
-        }
-        left
+        self.read_pending_removals()
     }
 
     /// [`Host::finish_removals`] from [`Host::status`]: with the computer's
@@ -3606,6 +3770,35 @@ impl Host {
         )
         .await;
     }
+}
+
+/// Refuses an explicit display name that differs from `existing`'s name unless
+/// `allow_rename` is true.
+fn check_rename_against(
+    existing: Option<&HostConfig>,
+    requested: Option<&str>,
+    allow_rename: bool,
+) -> Result<()> {
+    if allow_rename {
+        return Ok(());
+    }
+    let Some(requested) = requested.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(());
+    };
+    let Some(current) = existing.map(|c| c.name.trim()).filter(|n| !n.is_empty()) else {
+        return Ok(());
+    };
+    if current == requested {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(format!(
+        "refusing to rename this computer from {current:?} to {requested:?}: `--name` sets \
+         this computer's own Spaces display name (not a remote computer or Space). To set up \
+         another computer or bot host, run `{cli} host setup` on that machine instead (or name \
+         a new Space with `{cli} spaces create --name`). To rename this computer, pass `--rename` \
+         (for example `{cli} host setup --name {requested:?} --rename`) or use `{cli} spaces rename`.",
+        cli = crate::cli(),
+    )))
 }
 
 /// Renames `from` to `to`, copying across volumes.
@@ -3758,11 +3951,30 @@ fn missing_libraries_message(missing: &[String]) -> String {
     )
 }
 
+/// Starts `manager` and confirms it stays running, stopping any partially
+/// started service if confirmation fails.
+async fn start_and_confirm(
+    manager: &dyn crate::service::ServiceManager,
+    log: &Path,
+    timing: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<()> {
+    manager.start()?;
+    if let Err(e) = confirm_running(manager, log, timing).await {
+        let _ = manager.stop();
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// After starting the service: it must still be running a few seconds
 /// later (a service that exits at once is restarted by its runner and looks
 /// "activating"), or setup fails with the reason instead of reporting
 /// success.
-async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Path) -> Result<()> {
+async fn confirm_running(
+    manager: &dyn crate::service::ServiceManager,
+    log: &Path,
+    timing: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<()> {
     if manager.state().kind == "fake" {
         return Ok(());
     }
@@ -3776,7 +3988,12 @@ async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Pat
     // appear (Windows scans a new executable on its first run), so a check
     // a second after the start found no process and reported a host that
     // then ran (CUA-3513).
-    let start_wait = std::time::Duration::from_millis(ms("CUA_HOST_START_WAIT_MS", 20_000));
+    let (start_wait, settle_dur) = timing.unwrap_or_else(|| {
+        (
+            std::time::Duration::from_millis(ms("CUA_HOST_START_WAIT_MS", 20_000)),
+            std::time::Duration::from_millis(ms("CUA_HOST_START_SETTLE_MS", 4000)),
+        )
+    });
     let started = std::time::Instant::now();
     while !manager.state().running {
         if started.elapsed() >= start_wait {
@@ -3792,8 +4009,7 @@ async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Pat
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     // Then it must stay up.
-    let settle = ms("CUA_HOST_START_SETTLE_MS", 4000);
-    let step = std::time::Duration::from_millis((settle / 3).max(1));
+    let step = (settle_dur / 3).max(std::time::Duration::from_millis(1));
     for _ in 0..3 {
         tokio::time::sleep(step).await;
         let st = manager.state();
@@ -3810,13 +4026,25 @@ async fn confirm_running(manager: &dyn crate::service::ServiceManager, log: &Pat
 }
 
 /// The last 3 lines of the driver's log, joined with ` | ` ("" when none).
+///
+/// Reads only the log's end: nothing rotates it, so on a host up for months
+/// it can be larger than memory.
 fn log_tail(log: &Path) -> String {
-    std::fs::read_to_string(log)
-        .map(|t| {
-            let lines: Vec<&str> = t.lines().rev().take(3).collect();
-            lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        })
-        .unwrap_or_default()
+    use std::io::{Read as _, Seek as _};
+    const TAIL_BYTES: u64 = 16 * 1024;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(log)?;
+        let start = f.metadata()?.len().saturating_sub(TAIL_BYTES);
+        f.seek(std::io::SeekFrom::Start(start))?;
+        let mut end = Vec::new();
+        f.take(TAIL_BYTES).read_to_end(&mut end)?;
+        Ok(end)
+    };
+    let end = read().unwrap_or_default();
+    let text = String::from_utf8_lossy(&end);
+    let mut lines: Vec<&str> = text.lines().rev().take(3).collect();
+    lines.reverse();
+    lines.join(" | ")
 }
 
 /// Locates (or downloads) cua-spacesd and installs it at `dest`.
@@ -3851,6 +4079,15 @@ async fn remove_dir_retrying(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_registration_is_named_whatever_its_id_holds() {
+        let e = super::refused_saved_registration(
+            "machine\u{e9}-1",
+            super::Error::Conflict("taken".into()),
+        );
+        assert!(e.to_string().contains("(machine\u{e9})"), "{e}");
+    }
+
     #[test]
     fn missing_libraries_are_read_from_ldd() {
         let out = "\tlinux-vdso.so.1 (0x00007ffd)\n\tlibXi.so.6 => not found\n\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x1)\n\tlibXtst.so.6 => not found\n";
@@ -4113,7 +4350,6 @@ mod tests {
 
     #[test]
     fn share_edges_go_into_the_policy_with_owner_only_token_files() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let host = Host::new(dir.path());
         // No host policy: nothing to join with.
@@ -4137,10 +4373,14 @@ mod tests {
         assert!(valid_machine_id(&p.edges[0].machine_id));
         let tf = &p.edges[0].token_file;
         assert_eq!(std::fs::read_to_string(tf).unwrap().trim(), "secret");
-        assert_eq!(
-            std::fs::metadata(tf).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(tf).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         // The token is never in the policy itself.
         assert!(
             !std::fs::read_to_string(host.paths.policy())
@@ -4151,6 +4391,21 @@ mod tests {
         assert!(host.set_share_edges(&[]).unwrap());
         assert!(host.policy().unwrap().unwrap().edges.is_empty());
         assert!(!tf.exists());
+    }
+
+    /// Only the log's end is read, whatever came before it: here far more
+    /// than fits, and a byte that is not text.
+    #[test]
+    fn the_log_tail_reads_only_the_end() {
+        use std::io::{Seek as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("driver.log");
+        let mut f = std::fs::File::create(&log).unwrap();
+        // Sparse: takes no disk, but reading it whole would take 1 GiB.
+        f.seek(std::io::SeekFrom::Start(1 << 30)).unwrap();
+        f.write_all(b"\xff\none\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(super::log_tail(&log), "two | three | four");
+        assert_eq!(super::log_tail(&dir.path().join("none")), "");
     }
 
     #[tokio::test]

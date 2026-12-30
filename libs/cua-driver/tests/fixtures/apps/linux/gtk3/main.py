@@ -53,6 +53,7 @@ class HarnessWindow(Gtk.Window):
         self.drag_events = 0
         self._slider_held = False
         self.slider_presses = 0
+        self.slider_peak = 0
         self.slider_releases = 0
         self._effect_during_drag = "none"
 
@@ -299,6 +300,9 @@ class HarnessWindow(Gtk.Window):
         GLib.timeout_add(250, self.show_prompt)
 
     def show_prompt(self):
+        # Opening a cold dialog can block the GTK main loop after the
+        # timer fires. Keep both stages inside the stacking oracle.
+        GLib.usleep(250_000)
         dialog = Gtk.Dialog(title="Review changes", transient_for=self, modal=True)
         dialog.set_focus_on_map(False)
         dialog.add_button("Keep private", Gtk.ResponseType.REJECT)
@@ -355,7 +359,10 @@ class HarnessWindow(Gtk.Window):
         return False
 
     def on_scale(self, s):
-        self.scale_status.set_text(f"slider_value={int(s.get_value())}")
+        self.slider_peak = max(self.slider_peak, int(s.get_value()))
+        self.scale_status.set_text(
+            f"slider_value={int(s.get_value())} peak={self.slider_peak} starts={self.slider_presses}"
+        )
 
     def on_scale_button(self, _w, ev, held):
         if ev.button == 1:

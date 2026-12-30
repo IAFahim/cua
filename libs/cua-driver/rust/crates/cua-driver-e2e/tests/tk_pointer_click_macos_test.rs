@@ -167,10 +167,12 @@ fn window_bounds(fixture: &mut TkFixture) -> Value {
 }
 
 fn pointer(fixture: &mut TkFixture) -> (f64, f64) {
-    let position = fixture.driver.call("get_cursor_position", json!({}));
+    let position = fixture
+        .driver
+        .call("get_desktop_state", json!({"metadata_only":"pointer"}));
     assert!(
         !position.is_error(),
-        "get_cursor_position: {}",
+        "pointer metadata: {}",
         position.text()
     );
     (
@@ -204,11 +206,6 @@ fn tk_window_pixel_click_foreground_moves_pointer_and_reaches_target() {
         Some("foreground"),
         "{}",
         click.raw
-    );
-    assert!(
-        click.text().contains("hardware pointer moved"),
-        "result must say the pointer moved: {}",
-        click.text()
     );
     wait_for(
         || {
@@ -272,7 +269,7 @@ fn tk_window_pixel_click_background_is_refused_without_delivery() {
         "{}",
         click.raw
     );
-    assert_eq!(structured["toolkit"], "tk", "{}", click.raw);
+    assert!(click.text().contains("tk: "), "{}", click.raw);
     assert_eq!(
         structured["escalation"]["recommended"], "foreground",
         "{}",

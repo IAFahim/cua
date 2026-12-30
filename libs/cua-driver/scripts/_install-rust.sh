@@ -2,7 +2,7 @@
 # _install-rust.sh — private helper invoked by libs/cua-driver/scripts/install.sh
 # (the canonical user-facing installer).
 #
-# Downloads the latest cua-driver-rs release tarball from GitHub Releases
+# Downloads the latest Cua Driver release tarball from GitHub Releases
 # and drops the binary into ~/.local/bin (or a path given via --bin-dir /
 # CUA_DRIVER_RS_INSTALL_DIR). Sudo-free.
 #
@@ -21,6 +21,8 @@
 #   --no-connect         do not connect Claude Code, Codex and Cursor to Cua
 #                        Driver (and skip the permission guide); same as
 #                        CUA_DRIVER_NO_CONNECT=1
+#   --no-permissions     do not open the macOS permission guide; same as
+#                        CUA_DRIVER_NO_PERMISSIONS=1
 #   --no-test            do not run `cua-driver test` at the end; same as
 #                        CUA_DRIVER_NO_TEST=1
 #
@@ -151,6 +153,7 @@ HOME_DIR="${CUA_DRIVER_RS_HOME:-$HOME/.cua-driver}"
 LEGACY_HOME_DIR="$HOME/.cua-driver-rs"
 NO_MODIFY_PATH="${CUA_DRIVER_RS_NO_MODIFY_PATH:-0}"
 NO_CONNECT="${CUA_DRIVER_NO_CONNECT:-0}"
+NO_PERMISSIONS="${CUA_DRIVER_NO_PERMISSIONS:-0}"
 NO_TEST="${CUA_DRIVER_NO_TEST:-0}"
 # Post-install GC: how many per-version release dirs to retain. Validated
 # below as a non-negative integer; 0 means "never GC". The dir that
@@ -188,6 +191,7 @@ while [[ $# -gt 0 ]]; do
         --channel=*) CHANNEL_ARG="${1#*=}"; CHANNEL_EXPLICIT=1; shift ;;
         --require-signature) REQUIRE_SIGNATURE=1; shift ;;
         --no-connect) NO_CONNECT=1; shift ;;
+        --no-permissions) NO_PERMISSIONS=1; shift ;;
         --no-test) NO_TEST=1; shift ;;
         --) shift ;;
         *) printf 'error: unknown option: %s\n' "$1" >&2; exit 2 ;;
@@ -437,7 +441,7 @@ acquire_install_lock() {
     local waited=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         if (( waited == 0 )); then
-            log "another cua-driver-rs install is already in progress (lock at $LOCK_DIR); waiting..."
+            log "another Cua Driver install is already in progress (lock at $LOCK_DIR); waiting..."
         fi
         sleep "$LOCK_POLL_INTERVAL_SECONDS"
         waited=$((waited + LOCK_POLL_INTERVAL_SECONDS))
@@ -738,7 +742,7 @@ case "$OS-$ARCH_RAW" in
     Linux-aarch64|Linux-arm64)       LABEL="linux-arm64"   ; TARGET="aarch64-unknown-linux-gnu" ;;
     *)
         err "unsupported platform: $OS / $ARCH_RAW"
-        err "  cua-driver-rs ships prebuilts for: darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64."
+        err "  Cua Driver ships prebuilts for: darwin-arm64, darwin-x86_64, linux-x86_64, linux-arm64."
         err "  Windows users: install via install.ps1 (irm https://cua.ai/driver/install.ps1 | iex)."
         exit 1
         ;;
@@ -767,7 +771,7 @@ done
 # asset — see the recovery at the download step below.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-CUA_DRIVER_RS_BAKED_VERSION="0.82.1" # published-installer-version
+CUA_DRIVER_RS_BAKED_VERSION="0.88.2" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a macOS archive published unsigned) are
@@ -972,7 +976,6 @@ else
     log "resolving latest $SELECTED_CHANNEL release via GitHub API"
     if ! API_VERSION="$(resolve_latest_version_from_api)"; then
         err "no release matching ${SELECTED_TAG_PREFIX}* found on $REPO"
-        err "  (cua-driver-rs is a BETA-stage cross-platform port; releases may not be published yet.)"
         exit 1
     fi
     TAG="${SELECTED_TAG_PREFIX}${API_VERSION}"
@@ -985,9 +988,6 @@ else
     VERSION="${TAG#${TAG_PREFIX}}"
 fi
 
-# Releases through 0.12.6 predate semantic cursor themes.
-# Newer releases must contain both packaged copies.
-CURSOR_THEME_REQUIRED_FROM="0.12.7"
 version_is_at_least() {
     local version="$1" minimum="$2"
     local v_major v_minor v_patch m_major m_minor m_patch
@@ -1022,8 +1022,8 @@ print_downgrade_notice() {
 # Prefer the slim architecture-matched CLI archive (`*-<label>-cli.tar.gz`):
 #   macOS — single-arch signed/notarized `CuaDriver.app/` + notices (omits the
 #     SDK dylib, Node addon, duplicate bare CLI binary, and unused CPU arch).
-#   Linux — standalone `cua-driver`, `cua-cursor-theme`, `wayland-helper`, and
-#     notices (omits the SDK library, Node addon, and ABI header).
+#   Linux — standalone `cua-driver`, `wayland-helper`, and notices
+#     (omits the SDK library, Node addon, and ABI header).
 #
 # When the slim archive returns HTTP 404 (historical releases before slim
 # packaging, or mirrors carrying only legacy assets), fall back to the legacy
@@ -1290,24 +1290,21 @@ tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
 #       ├── LICENSE
 #       └── THIRD_PARTY_NOTICES.md
 #   Linux slim CLI and legacy bare-runtime tarballs expand to archive root:
-#     cua-driver, cua-cursor-theme, and wayland-helper/ at the root.
+#     cua-driver and wayland-helper/ at the root.
 case "$LABEL" in
     darwin-*)
         if [[ "$TARBALL" == *-cli.tar.gz ]]; then
             STAGE="cua-driver-rs-${VERSION}-${LABEL}-cli"
             SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
             SRC="$SRC_APP/Contents/MacOS/$BINARY_NAME"
-            SRC_THEME="$SRC_APP/Contents/MacOS/cua-cursor-theme"
         else
             STAGE="cua-driver-rs-${VERSION}-darwin-universal"
             SRC="$TMP_DIR/$STAGE/$BINARY_NAME"
-            SRC_THEME="$TMP_DIR/$STAGE/cua-cursor-theme"
             SRC_APP="$TMP_DIR/$STAGE/$APP_NAME"
         fi
         ;;
     *)
         SRC="$TMP_DIR/$BINARY_NAME"
-        SRC_THEME="$TMP_DIR/cua-cursor-theme"
         SRC_WAYLAND_HELPER="$TMP_DIR/wayland-helper"
         SRC_APP=""
         ;;
@@ -1316,23 +1313,6 @@ if [[ ! -f "$SRC" ]]; then
     err "expected $BINARY_NAME in tarball but didn't find it"
     ls -la "$TMP_DIR"
     exit 1
-fi
-THEME_AVAILABLE=1
-if [[ ! -f "$SRC_THEME" ]] || {
-    [[ -n "$SRC_APP" ]] &&
-    [[ ! -f "$SRC_APP/Contents/MacOS/cua-cursor-theme" ]]
-}; then
-    THEME_AVAILABLE=0
-fi
-if [[ "$THEME_AVAILABLE" == "0" ]] && version_is_at_least \
-    "$VERSION" "$CURSOR_THEME_REQUIRED_FROM"; then
-    err "expected cua-cursor-theme in tarball but didn't find it"
-    ls -la "$TMP_DIR"
-    exit 1
-fi
-if [[ "$THEME_AVAILABLE" == "0" ]]; then
-    printf 'warning: release %s predates cua-cursor-theme; installing without custom cursor themes\n' \
-        "$VERSION" >&2
 fi
 
 if [[ "$CHANNEL_EXPLICIT" == "1" ]]; then
@@ -1438,7 +1418,7 @@ DAEMONS_STOPPED_BEFORE_SWAP=0
 if [[ "$OS" == "Darwin" && -n "$SRC_APP" && -d "$SRC_APP" ]]; then
     if [[ ! -w "/Applications" ]]; then
         err "/Applications is not writable. Re-run this installer in a shell where it is, or grant write access."
-        err "  Without the .app bundle, \`cua-driver-rs mcp\` from an IDE terminal will not auto-relaunch into a TCC-correct daemon."
+        err "  Without the .app bundle, \`cua-driver mcp\` from an IDE terminal will not auto-relaunch into a TCC-correct daemon."
         exit 1
     fi
     if ! command -v codesign >/dev/null 2>&1; then
@@ -1616,9 +1596,6 @@ else
 
     mkdir -p "$VERSIONED_DIR"
     install -m 0755 "$SRC" "$VERSIONED_DIR/$BINARY_NAME"
-    if [[ "$THEME_AVAILABLE" == "1" ]]; then
-        install -m 0755 "$SRC_THEME" "$VERSIONED_DIR/cua-cursor-theme"
-    fi
     if [[ -d "${SRC_WAYLAND_HELPER:-}" ]]; then
         mkdir -p "$VERSIONED_DIR/wayland-helper"
         cp -R "$SRC_WAYLAND_HELPER/." "$VERSIONED_DIR/wayland-helper/"
@@ -1767,7 +1744,7 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
         PATH_LINE=$(printf 'export PATH="%s:$PATH"' "$BIN_DIR")
         if ! grep -Fqx "$PATH_LINE" "$SHELL_RC" 2>/dev/null; then
             {
-                printf '\n# Added by cua-driver-rs installer — see https://github.com/trycua/cua\n'
+                printf '\n# Added by the Cua Driver installer — see https://github.com/trycua/cua\n'
                 printf '%s\n' "$PATH_LINE"
             } >> "$SHELL_RC"
             log "appended PATH update to $SHELL_RC — open a new shell or run \`source $SHELL_RC\`"
@@ -1777,7 +1754,7 @@ if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
 fi
 
 echo ""
-echo "cua-driver-rs $VERSION installed."
+echo "Cua Driver $VERSION installed."
 echo ""
 print_shadow_warning
 
@@ -1808,9 +1785,10 @@ fi
 # binary without `connect` / `test` falls back to the hints below. A failing
 # step never fails the install.
 driver_has_command() {
-    # `--help` prints one "Subcommands:" line; older binaries do not list the
-    # new ones (and exit 0 for any argument, so the exit code says nothing).
-    "$BIN_LINK" --help 2>&1 | grep -E "^Subcommands:.*(: |, )$1(,|\$)" >/dev/null 2>&1
+    # From 0.88, `--help` lists one command per line. Before, it printed one
+    # "Subcommands:" line, and older binaries do not list the new ones (and
+    # exit 0 for any argument, so the exit code says nothing).
+    "$BIN_LINK" --help 2>&1 | grep -E "^Subcommands:.*(: |, )$1(,|\$)|^  $1( |\$)" >/dev/null 2>&1
 }
 
 CONNECTED_AGENT=""
@@ -1829,7 +1807,7 @@ fi
 
 # The permission guide needs a person at a terminal: stdin and stdout attached
 # and no CI. `curl ... | bash` has no terminal on stdin, so it skips this.
-if [[ "$NO_CONNECT" != "1" && "$(uname -s)" == "Darwin" && -t 0 && -t 1 && -z "${CI:-}" ]]; then
+if [[ "$NO_CONNECT" != "1" && "$NO_PERMISSIONS" != "1" && "$(uname -s)" == "Darwin" && -t 0 && -t 1 && -z "${CI:-}" ]]; then
     echo ""
     echo "Next, turn on the two switches Cua Driver needs. A guide window will help."
     "$BIN_LINK" permissions grant || echo "Permissions are not finished. Run later: $BIN_LINK permissions grant"

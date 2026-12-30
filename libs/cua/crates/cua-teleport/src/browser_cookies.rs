@@ -48,8 +48,8 @@ pub struct DecryptedCookie {
     pub host_key: String,
     /// Cookie name.
     pub name: String,
-    /// Decrypted value.
-    pub value: Zeroizing<String>,
+    /// Decrypted value: the bytes the server set, which need not be UTF-8.
+    pub value: Zeroizing<Vec<u8>>,
     /// Cookie path.
     pub path: String,
     /// Expiry, `chrome_utc` microseconds since 1601-01-01 (0 for a session
@@ -121,6 +121,11 @@ pub struct UnavailableCookie {
 pub const APP_BOUND_REASON: &str =
     "Chrome protects it with app-bound encryption, which only Chrome itself can unlock on this PC";
 
+/// The reason shown for a cookie whose name or path is not text: a site may
+/// send any bytes, and a changed name is another cookie.
+pub const NOT_TEXT_REASON: &str =
+    "its name or path is not valid text, so it cannot be copied exactly";
+
 /// What one read produced: the cookies that decrypted and the ones that
 /// cannot (and why).
 #[derive(Debug, Default)]
@@ -139,7 +144,7 @@ impl DecryptedCookie {
         cua_teleport_bundle::cookies::CookieItem {
             host_key: self.host_key.clone(),
             name: self.name.clone(),
-            value: self.value.as_bytes().to_vec(),
+            value: self.value.to_vec(),
             path: self.path.clone(),
             expires_utc: self.expires_utc,
             is_secure: self.is_secure,
@@ -182,15 +187,14 @@ fn decrypt_cookie_value(
     keys: &mut SafeStorageKeys<'_>,
     host_key: &str,
     encrypted_value: &[u8],
-    plain_value: &str,
-) -> Result<String, TeleportError> {
+    plain_value: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
     if encrypted_value.is_empty() {
-        return Ok(plain_value.to_string());
+        return Ok(Zeroizing::new(plain_value.to_vec()));
     }
     let plain = keys.decrypt(encrypted_value)?;
     let value = strip_host_key_digest(host_key, &plain);
-    String::from_utf8(value.to_vec())
-        .map_err(|_| TeleportError::Provider("a decrypted cookie value is not UTF-8".into()))
+    Ok(Zeroizing::new(value.to_vec()))
 }
 
 /// Chrome 130 and later (`Cookies` meta version 24+) put SHA-256 of the
@@ -364,7 +368,14 @@ impl ChromeCookies {
     /// decrypt fails the whole read: a partial import would silently drop a
     /// cookie the destination needs and still report success.
     pub fn read(&self, sites: &[String]) -> Result<Vec<DecryptedCookie>, TeleportError> {
-        self.read_report(sites).map(|r| r.cookies)
+        let read = self.read_report(sites)?;
+        if !read.unavailable.is_empty() {
+            tracing::warn!(
+                count = read.unavailable.len(),
+                "cookies that cannot be read were left out"
+            );
+        }
+        Ok(read.cookies)
     }
 
     /// [`Self::read`], also reporting the cookies that cannot be read (a
@@ -402,12 +413,17 @@ impl ChromeCookies {
             if !wanted.is_empty() && !wanted.iter().any(|w| host_key_in_site(&r.host_key, w)) {
                 continue;
             }
-            if is_app_bound(&r.encrypted_value) {
+            let why = if r.not_text {
+                Some(NOT_TEXT_REASON)
+            } else {
+                is_app_bound(&r.encrypted_value).then_some(APP_BOUND_REASON)
+            };
+            if let Some(why) = why {
                 out.unavailable.push(UnavailableCookie {
                     host_key: r.host_key,
                     name: r.name,
                     site,
-                    reason: APP_BOUND_REASON.into(),
+                    reason: why.into(),
                 });
                 continue;
             }
@@ -415,7 +431,7 @@ impl ChromeCookies {
             out.cookies.push(DecryptedCookie {
                 host_key: r.host_key,
                 name: r.name,
-                value: Zeroizing::new(value),
+                value,
                 path: r.path,
                 expires_utc: r.expires_utc,
                 is_secure: r.is_secure,
@@ -476,7 +492,7 @@ impl ChromeCookies {
 struct Row {
     host_key: String,
     name: String,
-    value: String,
+    value: Zeroizing<Vec<u8>>,
     encrypted_value: Vec<u8>,
     path: String,
     expires_utc: i64,
@@ -484,6 +500,20 @@ struct Row {
     is_httponly: bool,
     samesite: i64,
     extra: CookieExtras,
+    /// `name` or `path` was not text: what they hold is only to show.
+    not_text: bool,
+}
+
+/// Column `idx` as text (empty for NULL), or why it is not: the same with
+/// what is not UTF-8 replaced.
+pub(crate) fn text_or_lossy(
+    r: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Result<String, String>> {
+    let bytes = r.get_ref(idx)?.as_bytes_or_null()?.unwrap_or_default();
+    Ok(std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| String::from_utf8_lossy(bytes).into_owned()))
 }
 
 /// Reads every row of `db`'s `cookies` table. Selects columns by name (not
@@ -493,7 +523,7 @@ struct Row {
 fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
     // Chrome holds `Cookies` open; read a private copy so a running browser's
     // lock never blocks the import and the original is untouched.
-    let tmp = tempfile_copy(db)?;
+    let tmp = crate::plain_copy::PrivateCopy::of("Cookies", db)?;
     let result = (|| -> rusqlite::Result<Vec<Row>> {
         let conn = rusqlite::Connection::open_with_flags(
             tmp.path(),
@@ -552,12 +582,19 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
                     }
                 }
             }
+            let (name, path) = (text_or_lossy(r, 1)?, text_or_lossy(r, 4)?);
             Ok(Row {
                 host_key: r.get(0)?,
-                name: r.get(1)?,
-                value: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                not_text: name.is_err() || path.is_err(),
+                name: name.unwrap_or_else(|shown| shown),
+                value: Zeroizing::new(
+                    r.get_ref(2)?
+                        .as_bytes_or_null()?
+                        .unwrap_or_default()
+                        .to_vec(),
+                ),
                 encrypted_value: r.get::<_, Option<Vec<u8>>>(3)?.unwrap_or_default(),
-                path: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                path: path.unwrap_or_else(|shown| shown),
                 expires_utc: r.get(5)?,
                 is_secure: r.get::<_, i64>(6)? != 0,
                 is_httponly: r.get::<_, i64>(7)? != 0,
@@ -568,56 +605,6 @@ fn read_rows(db: &Path) -> Result<Vec<Row>, TeleportError> {
         rows.collect()
     })();
     result.map_err(|e| TeleportError::Provider(format!("reading Cookies failed: {e}")))
-}
-
-/// A private copy of `path` that is deleted on drop.
-struct TempCopy(PathBuf);
-
-impl TempCopy {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempCopy {
-    fn drop(&mut self) {
-        // The private directory holds the copy and its journal sidecars.
-        if let Some(dir) = self.0.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
-/// Copies `src` and its `-wal`, `-shm` and `-journal` sidecars to a private
-/// directory. Chrome may be running: a WAL-mode database keeps recent commits
-/// only in `-wal`, and a rollback-journal database mid-write has a hot
-/// `-journal`; copying the main file alone would miss or tear them. SQLite
-/// replays/rolls back the sidecars on open, so the copy reads as a consistent
-/// snapshot while the original is never opened, locked or modified.
-fn tempfile_copy(src: &Path) -> Result<TempCopy, TeleportError> {
-    let dir = std::env::temp_dir().join(format!("cua-cookies-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir)
-        .map_err(|e| TeleportError::Provider(format!("temp dir for Cookies: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let dst = dir.join("Cookies");
-    // Sidecars first: a checkpoint between the two copies then only makes the
-    // main file newer than the log, which replays idempotently.
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut from = src.as_os_str().to_owned();
-        from.push(suffix);
-        let from = PathBuf::from(from);
-        if from.is_file() {
-            let _ = crate::plain_copy::copy_data_only(&from, &dir.join(format!("Cookies{suffix}")));
-        }
-    }
-    crate::plain_copy::copy_named("Cookies", src, &dst).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&dir);
-    })?;
-    Ok(TempCopy(dst))
 }
 
 /// A macOS privacy refusal in `e` said in plain words (what to turn on and
@@ -819,7 +806,7 @@ mod tests {
         for attr in ["com.apple.quarantine", "user.cua-test"] {
             assert_eq!(set_xattr(&src, attr, b"0081;00000000;Chrome;"), 0, "{attr}");
         }
-        let copy = tempfile_copy(&src).unwrap();
+        let copy = crate::plain_copy::PrivateCopy::of("Cookies", &src).unwrap();
         assert_eq!(
             std::fs::read(copy.path()).unwrap(),
             std::fs::read(&src).unwrap()
@@ -829,6 +816,40 @@ mod tests {
             listed.is_empty(),
             "the export copy carries xattrs: {listed:?}"
         );
+    }
+
+    /// A site may name a cookie with any bytes: one such cookie is reported,
+    /// and the others still travel.
+    #[test]
+    fn a_cookie_name_that_is_not_utf8_does_not_fail_the_read() {
+        let p = tempfile::tempdir().unwrap();
+        let row = |name| TestCookieRow {
+            host_key: "a.test",
+            name,
+            encrypted_value: Vec::new(),
+            path: "/",
+            expires_utc: 0,
+            is_secure: true,
+            is_httponly: true,
+            samesite: 0,
+        };
+        write_cookies_db_for_tests(p.path(), &[row("sid"), row("odd")]).unwrap();
+        rusqlite::Connection::open(p.path().join("Cookies"))
+            .unwrap()
+            .execute(
+                "UPDATE cookies SET name = CAST(X'636166e9' AS TEXT) WHERE name = 'odd'",
+                [],
+            )
+            .unwrap();
+        let read = ChromeCookies::new(std::sync::Arc::new(crate::host::FakeHost::new()))
+            .with_platform(Platform::Linux)
+            .with_profile_dir(p.path())
+            .read_report(&[])
+            .unwrap();
+        let names: Vec<_> = read.cookies.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["sid"]);
+        assert_eq!(read.unavailable.len(), 1);
+        assert_eq!(read.unavailable[0].reason, NOT_TEXT_REASON);
     }
 
     #[test]
@@ -910,9 +931,9 @@ mod tests {
         let only_github = reader.read(&["github.com".into()]).unwrap();
         assert_eq!(only_github.len(), 2, "{only_github:?}");
         assert!(only_github.iter().all(|c| c.site == "github.com"));
-        let values: Vec<&str> = only_github.iter().map(|c| c.value.as_str()).collect();
-        assert!(values.contains(&"gh-session-abc"));
-        assert!(values.contains(&"gh-api-xyz"));
+        let values: Vec<&[u8]> = only_github.iter().map(|c| c.value.as_slice()).collect();
+        assert!(values.contains(&&b"gh-session-abc"[..]));
+        assert!(values.contains(&&b"gh-api-xyz"[..]));
         assert!(
             !format!("{only_github:?}").contains("gh-session-abc"),
             "Debug redacts"
@@ -1004,7 +1025,7 @@ mod tests {
             .find(|c| c.extra.partition().is_some())
             .unwrap();
         assert_eq!(partitioned.extra, full);
-        assert_eq!(partitioned.value.as_str(), "sess-value");
+        assert_eq!(partitioned.value.as_slice(), b"sess-value");
         let plain = read
             .cookies
             .iter()
@@ -1065,7 +1086,7 @@ mod tests {
             .read_report(&[])
             .unwrap();
         assert_eq!(read.cookies.len(), 1);
-        assert_eq!(read.cookies[0].value.as_str(), "win-session");
+        assert_eq!(read.cookies[0].value.as_slice(), b"win-session");
         assert_eq!(read.unavailable.len(), 1);
     }
 
@@ -1078,7 +1099,7 @@ mod tests {
         assert!(!profile.join("Cookies").exists());
         let got = read_linux(&profile).unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].value.as_str(), "gh-session-abc");
+        assert_eq!(got[0].value.as_slice(), b"gh-session-abc");
     }
 
     /// Older Chrome: only the legacy root `Cookies` exists.
@@ -1152,7 +1173,7 @@ mod tests {
         let before = std::fs::read(&db).unwrap();
         let got = read_linux(&profile).unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].value.as_str(), "gh-session-abc");
+        assert_eq!(got[0].value.as_slice(), b"gh-session-abc");
         // The live database was only copied, never written.
         assert_eq!(std::fs::read(&db).unwrap(), before);
         drop(live);
@@ -1220,7 +1241,7 @@ mod tests {
             .with_browser("brave")
             .read(&[])
             .unwrap();
-        assert_eq!(cookies[0].value.as_str(), "brave-cookie-value");
+        assert_eq!(cookies[0].value.as_slice(), b"brave-cookie-value");
         assert!(!host.calls_of(EffectKind::KeychainRead).is_empty());
     }
 
@@ -1250,7 +1271,42 @@ mod tests {
             .with_platform(Platform::Linux)
             .with_profile_dir(&profile);
         let rows = reader.read(&[]).unwrap();
-        assert_eq!(rows[0].value.as_str(), "plain-value");
+        assert_eq!(rows[0].value.as_slice(), b"plain-value");
+    }
+
+    /// Servers may set bytes that are not UTF-8 and Chrome keeps them. One such
+    /// cookie must neither stop the import nor be changed by it.
+    #[test]
+    fn a_value_that_is_not_utf8_travels_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = chromium_crypto::derive_key(chromium_crypto::LINUX_V10_PASSWORD, 1);
+        let mut rows = one_row();
+        rows[0].name = "latin1";
+        rows[0].encrypted_value = chromium_crypto::encrypt_v10(&key, b"caf\xe9");
+        rows.extend(one_row());
+        write_cookies_db_for_tests(dir.path(), &rows).unwrap();
+        rusqlite::Connection::open(dir.path().join("Cookies"))
+            .unwrap()
+            .execute(
+                "INSERT INTO cookies (host_key, name, value, encrypted_value, path, expires_utc, \
+                 is_secure, is_httponly) VALUES ('a.test', 'legacy', CAST(X'80ff' AS TEXT), X'', \
+                 '/', 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let mut got: Vec<_> = read_linux(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(DecryptedCookie::into_item)
+            .map(|c| (c.name.clone(), c.value.clone()))
+            .collect();
+        got.sort();
+        let want = [
+            ("latin1", &b"caf\xe9"[..]),
+            ("legacy", b"\x80\xff"),
+            ("user_session", b"gh-session-abc"),
+        ];
+        assert_eq!(got, want.map(|(n, v)| (n.to_string(), v.to_vec())));
     }
 
     #[test]

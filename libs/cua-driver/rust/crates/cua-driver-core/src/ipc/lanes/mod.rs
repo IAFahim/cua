@@ -21,6 +21,7 @@ pub use ring::{Frame, FrameReader, FrameWriter, PixelFormat, TargetEpoch, CAPACI
 use super::{ConnectPolicy, LocalIpcStream};
 use crate::{
     daemon::DaemonResponse,
+    image_defaults::ImageDefaults,
     mcp_wire::{validate_request_envelope, ProtocolEra, ProtocolSession},
     protocol::{Request, Response},
 };
@@ -43,10 +44,22 @@ pub enum Surface {
     Tools {
         text_only: bool,
     },
-    Live {
-        pid: Option<u32>,
-        foreground: bool,
-    },
+    Live(LiveGrant),
+}
+
+/// Host-selected live session options. An absent PID lets the packed tools
+/// choose the process. Omit new options on the wire for older daemons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveGrant {
+    pub pid: Option<u32>,
+    /// Foreground input, pointer movement and potentially overlapping crops.
+    pub foreground: bool,
+    /// Permit window activation independently of foreground input.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_foreground: bool,
+    #[serde(skip_serializing_if = "ImageDefaults::is_empty")]
+    pub image: ImageDefaults,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -247,11 +260,15 @@ pub async fn acknowledge(
     #[cfg(unix)]
     let mapping = "scm_rights";
     #[cfg(windows)]
-    let mapping = frames.handle.to_string();
-    let ack = DaemonResponse::ok(json!({
+    let mapping = frames.handle.wire_id().to_string();
+    let mut fields = json!({
         "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
-    }));
-    let ack = line(&ack, MAX_COMMAND)?;
+    });
+    let documents = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+    if !documents.is_empty() {
+        fields["exclusion_documents"] = json!(documents);
+    }
+    let ack = line(&DaemonResponse::ok(fields), MAX_COMMAND)?;
     #[cfg(unix)]
     os::send(writer.as_ref(), &frames.handle, &ack).await?;
     #[cfg(windows)]
@@ -292,10 +309,19 @@ impl<R: AsyncBufRead + Unpin> Receiver<R> {
     }
 }
 
+// A local CLI or MCP proxy cannot inspect native recipients. Refuse an
+// older or differently configured daemon before forwarding a single tool.
+fn require_exclusions(required: &[String], acknowledgement: &Value) -> Result<()> {
+    let enforced = acknowledgement["exclusion_documents"].as_array();
+    ensure!(required.iter().all(|id| enforced.is_some_and(|ids|
+        ids.iter().any(|item| item.as_str() == Some(id.as_str()))
+    )), "The daemon does not enforce the configured application exclusions. Start it with the same policy file.");
+    Ok(())
+}
+
 impl Client {
-    /// None only for an older daemon's positive, unversioned session ack.
-    /// Never downgrade on an auth error, a malformed ack or a partial call.
-    pub async fn connect(path: &str, surface: Surface) -> Result<Option<Self>> {
+    /// Refuses a daemon from before this protocol instead of downgrading.
+    pub async fn connect(path: &str, surface: Surface) -> Result<Self> {
         let stream = LocalIpcStream::connect(path, ConnectPolicy::STARTUP).await?;
         tokio::time::timeout(
             std::time::Duration::from_secs(4),
@@ -305,7 +331,11 @@ impl Client {
         .context("daemon session acknowledgement timed out")?
     }
 
-    async fn open(mut stream: LocalIpcStream, surface: Surface) -> Result<Option<Self>> {
+    async fn open(mut stream: LocalIpcStream, surface: Surface) -> Result<Self> {
+        // Ask for the pipe server's kernel session before splitting the stream.
+        #[cfg(windows)]
+        let server_session =
+            os::pipe_server_session_id(&stream.0).context("could not resolve daemon session id")?;
         let begin = json!({"method":"session_begin","args":Hello{version:VERSION, surface}});
         send(&mut stream, &begin).await?;
         #[cfg(unix)]
@@ -331,27 +361,32 @@ impl Client {
             result["session_begin"] == true,
             "invalid session acknowledgement"
         );
-        if result.get("version").is_none() {
-            return Ok(None);
-        }
-        ensure!(result["version"] == VERSION, "incompatible daemon protocol");
+        ensure!(
+            result["version"] == VERSION,
+            "the running daemon speaks another protocol version. Stop it with `cua-driver stop` and retry"
+        );
+        let required = crate::restrictions::exclusion_documents().map_err(anyhow::Error::msg)?;
+        require_exclusions(&required, &result)?;
         let session: WindowSessionId = serde_json::from_value(result["session"].clone())?;
         ensure!(!session.0.is_empty(), "missing session id");
         #[cfg(unix)]
         ensure!(result["mapping"] == "scm_rights", "invalid frame handoff");
         #[cfg(windows)]
-        let handle = Some(uuid::Uuid::parse_str(
-            result["mapping"]
-                .as_str()
-                .context("missing frame mapping")?,
-        )?);
+        let handle = {
+            let id = uuid::Uuid::parse_str(
+                result["mapping"]
+                    .as_str()
+                    .context("missing frame mapping")?,
+            )?;
+            Some(os::ReadHandle::for_session(id, server_session))
+        };
         let frames = handle.as_ref().map(FrameReader::open).transpose()?;
-        Ok(Some(Self {
+        Ok(Self {
             session,
             frames,
             reader,
             writer,
-        }))
+        })
     }
 }
 

@@ -5,7 +5,8 @@
 //! callback nor this worker can deliver pixels or grant an action token.
 //! Keep native start/stop, both blocking, off the async runtime.
 
-use super::{build_window_capture_plan, current_window_capture_identity, lock_window_plan_cache};
+use super::sck;
+use crate::{capture_consent::window_stream_consented, windows::describe_window};
 use anyhow::{ensure, Context, Result};
 use cua_driver_core::desktop_state::Repaint;
 use screencapturekit::cm::SCFrameStatus;
@@ -14,7 +15,7 @@ use screencapturekit::prelude::{
     SCStreamOutputType,
 };
 use std::sync::{mpsc, Once};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 pub struct Surface(SCStream);
@@ -25,7 +26,6 @@ impl Surface {
 
     pub fn tick(&mut self) -> bool {
         crate::permissions::status::screen_recording_granted()
-            && crate::capture_consent::direct_capture_consented()
     }
 }
 
@@ -57,23 +57,18 @@ fn start(
         crate::permissions::status::screen_recording_granted(),
         "window stream needs Screen Recording permission"
     );
+    let seen = describe_window(window).context("WindowServer lists no such window")?;
+    ensure!(seen.pid == i32::try_from(pid)?, "window owner changed");
+    // A capture that completed in this process is proof where the approvals
+    // file cannot be read.
     ensure!(
-        crate::capture_consent::direct_capture_consented(),
+        window_stream_consented(|| super::capture_readiness().ready),
         "window stream needs direct capture consent"
     );
-    let identity = current_window_capture_identity(window)?;
-    ensure!(identity.pid == i32::try_from(pid)?, "window owner changed");
-    let cached = lock_window_plan_cache().get_cloned_at(&window, Instant::now());
-    let plan = match cached.filter(|plan| plan.identity == identity) {
-        Some(plan) => plan,
-        None => build_window_capture_plan(window, identity)?,
-    };
+    let filter = sck::window_filter(&seen)?;
     // A small surface is sufficient. The ordinary SDK still takes the
     // full target image at the requested size after each coalesced repaint.
-    let (w, h) = watch_size(
-        f64::from_bits(identity.width),
-        f64::from_bits(identity.height),
-    )?;
+    let (w, h) = watch_size(seen.bounds.width, seen.bounds.height)?;
     let config = SCStreamConfiguration::new()
         .with_width(w)
         .with_height(h)
@@ -84,7 +79,7 @@ fn start(
         .with_captures_microphone(false);
     let failed = stop.clone();
     let mut stream = SCStream::new_with_delegate(
-        &plan.filter,
+        &filter,
         &config,
         ErrorHandler::new(move |_| {
             let _ = failed.try_send(());
@@ -118,7 +113,7 @@ fn start(
         )
         .context("window stream handler refused")?;
     ensure!(
-        !ready.is_closed() && current_window_capture_identity(window)? == identity,
+        !ready.is_closed() && sck::unchanged(&seen),
         "window subscription expired"
     );
     stream

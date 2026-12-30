@@ -38,6 +38,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import hyprland_session as hs  # noqa: E402
 
+import desktop_runtime as desktop  # noqa: E402
+
 v2, cdb_fairness, summarize_sentinel = hs.v2, hs.cdb_fairness, hs.summarize_sentinel
 BENCH = hs.BENCH
 LAB_TASKS = ("MB-09", "MB-10", "MB-11", "IR-01", "IR-02", "IR-03", "IR-04")
@@ -190,6 +192,8 @@ class LinuxCdbTask:
         "gnucash",
         "chrome",
         "google-chrome",
+        "chromium",
+        "chromium-browse",
     )
 
     def __init__(self, spec: dict[str, Any], artifacts: Path, seed: int | None = None) -> None:
@@ -205,6 +209,7 @@ class LinuxCdbTask:
         )
         self.procs: list[tuple[dict[str, Any], subprocess.Popen]] = []
         self.windows: dict[str, int] = {}
+        self.browser: dict[str, Any] | None = None
         self.log: list[str] = []
 
     def values(self, **extra: str) -> dict[str, str]:
@@ -294,6 +299,16 @@ class LinuxCdbTask:
             cwd = self.sub(app["cwd"]) if app.get("cwd") else str(self.bundle)
             Path(cwd).mkdir(parents=True, exist_ok=True)
             argv = [self.sub(p) for p in app["command"]]
+            if app.get("kind") == "browser":
+                argv = desktop.linux_browser_argv(argv, path=env.get("PATH"))
+                if argv:
+                    facts = desktop.linux_browser_facts(
+                        argv[0], path=env.get("PATH"), allow_env=False
+                    )
+                    if facts is not None:
+                        self.browser = facts
+            elif app.get("kind") == "electron" and desktop.is_linux_electron(argv):
+                argv = desktop.with_linux_password_store(argv, append=True)
             for p in argv:  # runtime dirs named in the arguments (GnuCash --logto)
                 if p.startswith("--logto="):
                     Path(p.split("=", 1)[1]).parent.mkdir(parents=True, exist_ok=True)
@@ -308,7 +323,7 @@ class LinuxCdbTask:
                 start_new_session=True,
             )
             self.procs.append((app, proc))
-            ready = (app.get("ready") or {}).get("url")
+            ready = (app.get("ready") or {}).get("url") or (app.get("ready") or {}).get("http")
             if ready:
                 self._wait_http(self.sub(ready), float(app["ready"].get("timeout_seconds", 20)))
             self.log.append(f"started {app['id']} pid={proc.pid}")
@@ -344,9 +359,20 @@ class LinuxCdbTask:
                         break
             time.sleep(0.5)
         if pending:
+            proc_by_id = {a["id"]: p for a, p in self.procs}
+            status = []
+            for a in pending:
+                proc = proc_by_id.get(a["id"])
+                if proc is None:
+                    state = "not-started"
+                elif proc.poll() is None:
+                    state = f"pid={proc.pid} alive"
+                else:
+                    state = f"pid={proc.pid} exited rc={proc.returncode}"
+                status.append(f"{a['id']} ({state})")
             raise RuntimeError(
                 "windows did not appear: "
-                + ", ".join(a["id"] for a in pending)
+                + ", ".join(status)
                 + f" (visible: {[X.title(w) for w in X.visible()][:20]})"
             )
         time.sleep(1.5)
@@ -388,14 +414,14 @@ class LinuxCdbTask:
             )
         except subprocess.TimeoutExpired:
             pass
-        if not result.is_file():
+        data = v2.read_result(result)
+        if data is None:
             return {
                 "passed": False,
                 "score": None,
                 "error": "evaluator wrote no result",
                 "harness_error": "evaluator_no_result",
             }
-        data = json.loads(result.read_text("utf-8"))
         checks_raw = (data.get("detail") or {}).get("checks") or data.get("checks") or {}
         checks = {
             n: bool(c.get("passed")) if isinstance(c, dict) else bool(c)
@@ -424,8 +450,7 @@ class LinuxCdbTask:
 
     def stop_apps(self) -> None:
         for _, proc in reversed(self.procs):
-            if proc.poll() is None:
-                hs.kill_group(proc)
+            hs.kill_group(proc)
         self.procs.clear()
         self.clear_leftovers()
 
@@ -511,19 +536,9 @@ def guard_loop(
     try:
         agent.wait(timeout=30)
     except subprocess.TimeoutExpired:
-        hs.kill_group(agent)
+        pass
+    hs.kill_group(agent)  # what the agent left running must not act during the evaluation
     return violations, front, timed_out
-
-
-def read_stream(path: Path) -> list[dict]:
-    events = []
-    if path.exists():
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                events.append(json.loads(raw))
-            except json.JSONDecodeError:
-                pass
-    return events
 
 
 def run(args: argparse.Namespace, command: list[str]) -> dict:
@@ -584,6 +599,8 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
                 return row
             finally:
                 row["setup_log"] = list(cdb.log)
+                if cdb.browser is not None:
+                    row["browser"] = cdb.browser
             first_window = next(iter(cdb.windows.values()), None)
         else:
             lab = subprocess.Popen(
@@ -688,30 +705,16 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             result.write_text(json.dumps(evaluation, indent=1), encoding="utf-8")
             try:
                 cdb.snapshot_workspace(out / "workspace-final.zip")
-            except OSError:
-                pass
-            if evaluation.get("harness_error"):
-                row["harness_error"] = f"evaluate: {evaluation['harness_error']}"
+            except (OSError, ValueError) as error:  # evidence only: the score stands
+                row["snapshot_error"] = f"{type(error).__name__}: {error}"
         else:
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(BENCH / "probes" / args.task / "evaluate.py"),
-                    "--seed",
-                    str(seed),
-                    "--state",
-                    str(state),
-                    "--events",
-                    str(events),
-                    "--result",
-                    str(result),
-                ],
-                capture_output=True,
-                timeout=60,
+            evaluation = v2.evaluate_probe(
+                BENCH / "probes" / args.task, seed, state, events, result
             )
-            evaluation = json.loads(result.read_text(encoding="utf-8")) if result.exists() else {}
+        if evaluation.get("harness_error"):
+            row["harness_error"] = f"evaluate: {evaluation['harness_error']}"
         soft: list = []
-        hard, mentions = G.scan_events(read_stream(out / "agent-transcript.jsonl"))
+        hard, mentions = G.scan_events(v2.read_jsonl(out / "agent-transcript.jsonl"))
         soft += mentions
         violations += [{"t_s": None, "kind": "tool_input", "detail": x} for x in hard]
         disturbance = summarize_sentinel.summarize(str(log))
@@ -737,8 +740,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         return row
     finally:
         for proc in procs:
-            if proc.poll() is None:
-                hs.kill_group(proc)
+            hs.kill_group(proc)
         if codex_tmp is not None:
             codex_tmp.cleanup()
         if cdb is not None:

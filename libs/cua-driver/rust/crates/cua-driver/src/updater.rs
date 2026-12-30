@@ -245,7 +245,9 @@ fn run_install_script_with_owner(
     {
         // Match the canonical curl-piped-to-bash invocation. install.sh
         // delegates to the Rust implementation by default.
-        let bash_cmd = format!("curl -fsSL {CANONICAL_INSTALL_SH} | bash");
+        // Without pipefail a failed download runs an empty script, and an
+        // update that installed nothing would report success.
+        let bash_cmd = format!("set -o pipefail; curl -fsSL {CANONICAL_INSTALL_SH} | bash");
         Command::new("bash")
             .env(VERSION_PIN_ENV, version)
             .env(INSTALL_CHANNEL_ENV, "update_apply")

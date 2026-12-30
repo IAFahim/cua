@@ -8,20 +8,31 @@
 use std::io::Write;
 use std::path::Path;
 
-use crate::Result;
 use crate::bundle::BundleWriter;
+use crate::{Result, TeleportError};
 
 /// Add one on-disk file to the bundle, skipping it (not failing) when it can't
-/// be read — a locked database or an absent optional file never aborts a
+/// be read, or when a bundle can't carry its path (a `:` in a name, say): a
+/// locked database, an absent optional file or one odd name never aborts a
 /// transfer. Mode defaults to 0600 since these are all profile/credential data.
+/// It is read no further than the bundle's size limit allows, so a huge file is
+/// refused by the limit and not by running out of memory.
 pub fn add_file_best_effort<W: Write>(
     writer: &mut BundleWriter<W>,
     disk: &Path,
     rel: &str,
 ) -> Result<()> {
-    match std::fs::read(disk) {
-        Ok(bytes) => writer.add_bytes(rel, 0o600, &bytes),
-        Err(_) => Ok(()),
+    let Ok(mut file) = std::fs::File::open(disk) else {
+        return Ok(());
+    };
+    match writer.add_reader(rel, 0o600, &mut file) {
+        // Nothing is added when a read fails part-way.
+        Err(TeleportError::Io(_)) => Ok(()),
+        Err(TeleportError::InvalidEntryPath(_)) => {
+            tracing::warn!("a file was left out: a bundle cannot carry its name");
+            Ok(())
+        }
+        done => done,
     }
 }
 
@@ -122,5 +133,53 @@ pub fn add_local_storage<W: std::io::Write>(
             tracing::warn!(error = %e, "localStorage could not be read as items; copying its files");
             add_dir_recursive(writer, disk, rel)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TransferScope;
+
+    /// A sparse file larger than any memory: the limit refuses it before it is
+    /// read, and it is not left out in silence.
+    #[test]
+    fn a_huge_file_meets_the_size_limit_not_the_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge");
+        // More than can be reserved; ext4 has no larger file than 16 TiB.
+        let len = 1 << if cfg!(target_os = "macos") { 50 } else { 43 };
+        std::fs::File::create(&huge).unwrap().set_len(len).unwrap();
+        let mut writer =
+            BundleWriter::with_limit(Vec::new(), "p", "P", TransferScope::FullProfile, 64);
+        let e = add_file_best_effort(&mut writer, &huge, "huge").unwrap_err();
+        assert!(
+            matches!(e, TeleportError::BundleTooLarge { limit_bytes: 64 }),
+            "{e}"
+        );
+        // What cannot be read is still skipped.
+        add_file_best_effort(&mut writer, dir.path(), "a-directory").unwrap();
+        add_file_best_effort(&mut writer, &dir.path().join("none"), "none").unwrap();
+    }
+
+    /// One name no bundle can carry leaves out that file, not the session.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_a_bundle_cannot_carry_does_not_fail_the_export() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["12:30 notes", "\\\\server", "kept"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let mut writer = BundleWriter::new(Vec::new(), "p", "P", TransferScope::FullProfile);
+        add_dir_recursive(&mut writer, dir.path(), "data").unwrap();
+        let bytes = writer.finish().unwrap();
+        let reader = crate::bundle::BundleReader::open(std::io::Cursor::new(bytes)).unwrap();
+        let paths: Vec<_> = reader
+            .header()
+            .entries
+            .iter()
+            .map(|e| e.rel_path.as_str())
+            .collect();
+        assert_eq!(paths, ["data/kept"]);
     }
 }

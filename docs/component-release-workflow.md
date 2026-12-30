@@ -147,13 +147,20 @@ when the tag's first parent has a current certification and the release
 changed only verified metadata. Otherwise the run must pass the full desktop
 matrix on the tag. A rebuild of an existing draft follows the same rule.
 
-Publication also requires attribution, staging smoke, platform builds, Windows
-x64 and ARM64 native package tests, archive contract, packaged MCP discovery,
-macOS notarization and Windows Authenticode checks. Only after the published
-signatures and installers pass does CD open the installer update PR.
-Successful CD completion triggers
-`CD: Cua Driver SDK packages`, which publishes the Python wheels, TypeScript SDK,
-and platform-native npm packages from the same tag.
+The `release` job runs as soon as the Cua Driver builds and checks pass.
+These include attribution, the platform builds, Hyprland plugin source
+packaging, archive verification, Windows x64 and ARM64 Node runtime tests,
+packaged MCP discovery, macOS signing and notarization, and Windows
+Authenticode verification.
+
+Before publishing, CD checks that the tag points to the certified commit
+and that the downloaded archives match the digest from archive verification.
+Missing or changed archives require a new verified draft rebuild. CD opens
+the installer update PR only after the published signatures and installers
+pass verification.
+
+After publication, `CD: Cua Driver SDK packages` publishes the Python wheels,
+TypeScript SDK and platform-native npm packages from the same tag.
 
 Watch the SDK publisher before calling the component shipped:
 

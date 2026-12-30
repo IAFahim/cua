@@ -110,7 +110,7 @@ impl IssuerClient for FakeIssuer {
                 "{}.{}.sig",
                 b64(&json!({"alg": "RS256", "kid": "k1"})),
                 b64(&json!({
-                    "iss": format!("https://oidc.cua.ai/a/{ACCT}"),
+                    "iss": format!("https://oidc.example/a/{ACCT}"),
                     "sub": format!("account:{ACCT}"),
                     "aud": req.audience,
                     "cua_conn": req.connection,
@@ -126,7 +126,7 @@ impl IssuerClient for FakeIssuer {
     async fn account(&self) -> Result<IssuerAccount, IssuerError> {
         Ok(IssuerAccount {
             account: ACCT.into(),
-            issuer: format!("https://oidc.cua.ai/a/{ACCT}"),
+            issuer: format!("https://oidc.example/a/{ACCT}"),
             subject: format!("account:{ACCT}"),
         })
     }
@@ -1312,8 +1312,7 @@ async fn an_agent_signed_in_to_the_clouds_cli_gets_the_exact_command() {
     assert_eq!(
         next.run.unwrap(),
         format!(
-            "cua cloud trust gcp | bash -s -- --project {PROJECT} --account {ACCT} --issuer-host {}",
-            trust::issuer_host(&cua_byoc::federation::issuer_url())
+            "cua cloud trust gcp | bash -s -- --project {PROJECT} --account {ACCT} --issuer-host oidc.example"
         )
     );
 
@@ -1472,4 +1471,24 @@ async fn azure_without_the_identity_needs_a_person_again() {
             .starts_with("https://portal.azure.com/")
     );
     assert!(w.store.connection("azure").unwrap().is_none());
+}
+
+/// A delete that ended after the VM: asked again, it deletes the interface
+/// and the address that were left (the address is billed on its own).
+#[tokio::test]
+async fn an_azure_delete_that_ended_half_way_is_finished_by_the_next() {
+    let f = fake_azure(3600).await;
+    let az = f.azure(Arc::new(FakeIssuer::default()), None);
+    let conn = azure_conn();
+    let made = az
+        .provision(&conn, &spec("owner-1", "cua-space-1"))
+        .await
+        .unwrap();
+    f.z.lock()
+        .unwrap()
+        .resources
+        .retain(|k, _| !k.contains("/virtualmachines/"));
+    az.delete(&conn, &made[0], "owner-1").await.unwrap();
+    let left: Vec<String> = f.z.lock().unwrap().resources.keys().cloned().collect();
+    assert!(left.iter().all(|k| !k.contains("cua-space-1")), "{left:?}");
 }

@@ -20,9 +20,9 @@
 
 import {
   CommandSides,
+  HeldButtons,
   modifiersOf,
   normalizePoint,
-  pointerButton,
   type InputModifier,
   type InteractiveInputEvent,
 } from "./core/mediaWire";
@@ -195,12 +195,22 @@ export interface InputControllerOptions {
   screen: () => HTMLElement;
   emit: Emit;
   keyOptions: () => KeyMapOptions;
-  /** Ctrl/Cmd+V: the host clipboard is pushed first, then the keys sent. */
-  onPaste?: (event: ClipboardEvent) => Promise<void> | void;
+  /** Send a Cmd chord's press and release together (a Mac host): Chromium
+   * fires no keyup for a key let go while Cmd is held, and a press with no
+   * release is a stuck key in the guest. */
+  wholeCommandChords?: boolean;
+  /** Ctrl/Cmd+V: the host clipboard is pushed first, then the keys sent (skipped when it returns false or throws). */
+  onPaste?: (event: ClipboardEvent) => Promise<boolean | void> | boolean | void;
   /** After Ctrl/Cmd+C or X: the guest clipboard is about to change. */
   onCopyShortcut?: () => void;
   /** Every emitted user action (the skill recorder listens). */
   onAction?: (event: InteractiveInputEvent) => void;
+}
+
+interface PendingPaste {
+  resolve: () => void;
+  cancel: () => void;
+  timer: number;
 }
 
 /** Wires DOM events to input events. */
@@ -211,9 +221,13 @@ export class InputController {
   private readonly touches = new Map<number, Touch>();
   private longPress: number | null = null;
   private touchMode: "none" | "pointer" | "scroll" | "longpress" = "none";
-  private pendingPaste: { resolve: () => void; timer: number } | null = null;
+  private pendingPaste: PendingPaste | null = null;
+  private pasteEpoch = 0;
   private readonly heldKeys = new Map<string, InteractiveInputEvent>();
   private readonly commandSides = new CommandSides();
+  /** Mouse and pen buttons; touches are tracked by `touchMode`. */
+  private readonly heldButtons = new HeldButtons((event) => this.point(event));
+  private lastPoint = { x_normalized: 0, y_normalized: 0 };
   enabled = true;
 
   constructor(private readonly options: InputControllerOptions) {
@@ -235,17 +249,38 @@ export class InputController {
 
   dispose(): void {
     this.releaseAll();
+    this.cancelLongPress();
+    if (this.touchMode === "pointer") {
+      this.send({ kind: "pointer", phase: "cancel", button: "left", ...this.lastPoint, modifiers: [] });
+    }
+    this.sendAll(this.heldButtons.cancel());
     for (const off of this.off.splice(0)) off();
     this.textarea.remove();
   }
 
   /** Releases every key still held down (focus loss). */
   releaseAll(): void {
+    this.pasteEpoch += 1;
+    this.pendingPaste?.cancel();
     for (const event of this.heldKeys.values()) {
       if (event.kind === "key") this.send({ ...event, state: "up", repeat: false });
     }
     this.heldKeys.clear();
     this.commandSides.reset();
+  }
+
+  /** Releases the held keys that are not modifiers: with Cmd held their keyup
+   * may never have come. One still pressed repeats, and goes down again. */
+  private releaseUnmodified(): void {
+    for (const [code, event] of this.heldKeys) {
+      if (event.kind !== "key" || ["shift", "control", "alt", "meta"].includes(event.key)) continue;
+      this.heldKeys.delete(code);
+      this.send({ ...event, state: "up", repeat: false });
+    }
+  }
+
+  private sendAll(events: InteractiveInputEvent[]): void {
+    for (const event of events) this.send(event);
   }
 
   private send(event: InteractiveInputEvent): void {
@@ -271,7 +306,8 @@ export class InputController {
   }
 
   private point(event: { clientX: number; clientY: number }) {
-    return normalizePoint(event.clientX, event.clientY, this.options.screen().getBoundingClientRect());
+    this.lastPoint = normalizePoint(event.clientX, event.clientY, this.options.screen().getBoundingClientRect());
+    return this.lastPoint;
   }
 
   private wire(): void {
@@ -292,14 +328,20 @@ export class InputController {
         return;
       }
       event.preventDefault();
-      if (mapped.kind === "key") this.heldKeys.set(event.code || mapped.key, mapped);
+      const whole = Boolean(this.options.wholeCommandChords) && event.metaKey && !MODIFIER_KEYS.has(event.key);
+      if (mapped.kind === "key" && !whole) this.heldKeys.set(event.code || mapped.key, mapped);
       this.send(mapped);
+      if (mapped.kind === "key" && whole) {
+        this.heldKeys.delete(event.code || mapped.key);
+        this.send({ ...mapped, state: "up", repeat: false });
+      }
       if (mapped.kind === "key" && (mapped.key === "c" || mapped.key === "x") && mapped.modifiers.length > 0) {
         this.options.onCopyShortcut?.();
       }
     });
     this.on(textarea, "keyup", (event) => {
       const asSuper = this.commandSides.rightOnly(event, "up");
+      if (event.key === "Meta" && this.options.wholeCommandChords) this.releaseUnmodified();
       // Release exactly what went down for this physical key, even if the
       // modifiers changed in between (Ctrl released before C).
       const held = this.heldKeys.get(event.code || event.key);
@@ -348,19 +390,14 @@ export class InputController {
         return;
       }
       surface.setPointerCapture?.(event.pointerId);
-      this.send({
-        kind: "pointer",
-        phase: "down",
-        button: pointerButton(event.button),
-        ...this.point(event),
-        modifiers: modifiersOf(event),
-      });
+      this.sendAll(this.heldButtons.down(event));
     });
     this.on(surface, "pointermove", (event) => {
       if (event.pointerType === "touch") {
         this.touchMove(event);
         return;
       }
+      this.sendAll(this.heldButtons.move(event));
       const now = performance.now();
       if (now - this.lastMove < MOVE_INTERVAL_MS) return;
       this.lastMove = now;
@@ -371,13 +408,7 @@ export class InputController {
         this.touchUp(event);
         return;
       }
-      this.send({
-        kind: "pointer",
-        phase: "up",
-        button: pointerButton(event.button),
-        ...this.point(event),
-        modifiers: modifiersOf(event),
-      });
+      this.sendAll(this.heldButtons.up(event));
     });
     this.on(surface, "pointercancel", (event) => {
       if (event.pointerType === "touch") {
@@ -387,7 +418,9 @@ export class InputController {
           this.send({ kind: "pointer", phase: "cancel", button: "left", ...this.point(event), modifiers: [] });
         }
         this.touchMode = "none";
+        return;
       }
+      this.sendAll(this.heldButtons.cancel());
     });
     this.on(surface, "contextmenu", (event) => event.preventDefault());
     this.on(
@@ -417,29 +450,53 @@ export class InputController {
   private holdForPaste(keyEvent: InteractiveInputEvent): void {
     // Up to 300 ms for the `paste` event (none comes when the host clipboard
     // is empty or the engine withholds it); the keys go out either way.
-    if (this.pendingPaste) window.clearTimeout(this.pendingPaste.timer);
-    const release = () => {
-      this.pendingPaste = null;
-      if (keyEvent.kind !== "key") return;
-      this.send(keyEvent);
-      this.send({ ...keyEvent, state: "up", repeat: false });
+    this.pendingPaste?.cancel();
+    const epoch = this.pasteEpoch;
+    let settled = false;
+    const entry: PendingPaste = {
+      timer: 0,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(entry.timer);
+        if (this.pendingPaste === entry) this.pendingPaste = null;
+      },
+      resolve: () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(entry.timer);
+        if (this.pendingPaste === entry) this.pendingPaste = null;
+        if (epoch !== this.pasteEpoch || keyEvent.kind !== "key") return;
+        this.send(keyEvent);
+        this.send({ ...keyEvent, state: "up", repeat: false });
+      },
     };
-    const timer = window.setTimeout(release, 300);
-    this.pendingPaste = { resolve: release, timer };
+    entry.timer = window.setTimeout(entry.resolve, 300);
+    this.pendingPaste = entry;
   }
 
   private async pasted(event: ClipboardEvent): Promise<void> {
     const pending = this.pendingPaste;
-    if (pending) window.clearTimeout(pending.timer);
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      this.pendingPaste = null;
+    }
+    const epoch = this.pasteEpoch;
+    let ok = true;
     try {
-      await this.options.onPaste?.(event);
-    } finally {
-      if (pending) pending.resolve();
-      else {
-        // A paste without the shortcut (context menu, mobile): type the text.
-        const text = event.clipboardData?.getData("text/plain");
-        if (text) this.send({ kind: "text_commit", text });
-      }
+      ok = (await this.options.onPaste?.(event)) !== false;
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      pending?.cancel();
+      return;
+    }
+    if (pending) pending.resolve();
+    else if (epoch === this.pasteEpoch) {
+      // A paste without the shortcut (context menu, mobile): type the text.
+      const text = event.clipboardData?.getData("text/plain");
+      if (text) this.send({ kind: "text_commit", text });
     }
   }
 

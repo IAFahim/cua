@@ -32,15 +32,17 @@ def _post_install_block() -> str:
     return source[start:end]
 
 
-def _fake_driver(tmp_path: Path, subcommands: str, connect_out: str, connect_rc: int = 0) -> Path:
+def _fake_driver(tmp_path: Path, help_text: str, connect_out: str, connect_rc: int = 0) -> Path:
     fake = tmp_path / "cua-driver"
     log = tmp_path / "calls.log"
+    help_file = tmp_path / "help.txt"
+    help_file.write_text(help_text + "\n", encoding="utf-8")
     fake.write_text(
         textwrap.dedent(f"""\
             #!/bin/sh
             echo "$@" >> '{log}'
             case "$1" in
-              --help) echo "cua-driver 9.9.9"; echo "Subcommands: {subcommands}" ;;
+              --help) cat '{help_file}' ;;
               connect) printf '%s\\n' '{connect_out}'; exit {connect_rc} ;;
               test) echo "Cua Driver works." ;;
               permissions) echo "grant ran" ;;
@@ -59,6 +61,7 @@ def _run(tmp_path: Path, fake: Path, flags: str = "", env: dict[str, str] | None
         "set -euo pipefail\n"
         f'BIN_LINK="{fake}"\n'
         f"NO_CONNECT=\"${{CUA_DRIVER_NO_CONNECT:-0}}\"\nNO_TEST=\"${{CUA_DRIVER_NO_TEST:-0}}\"\n"
+        "NO_PERMISSIONS=0\n"
         f"{flags}\n"
         + _post_install_block()
         + '\necho "FELL_THROUGH_TO_HINTS"\n',
@@ -79,12 +82,23 @@ def _run(tmp_path: Path, fake: Path, flags: str = "", env: dict[str, str] | None
     return result, calls
 
 
-NEW = "mcp, list-tools, test, connect, mcp-config"
+# `--help` as clap prints it, and as releases before 0.88 did.
+NEW = """Commands:
+  mcp           Run the stdio MCP server
+  connect       Connect Claude Code, Codex, Cursor and Factory Droid to Cua Driver
+  mcp-config    Print the MCP setup for one client
+  test          Alias of `cua-driver doctor`"""
+ONE_LINE = "Subcommands: mcp, list-tools, test, connect, mcp-config"
+# 0.88.0 had neither command, but named both in prose.
+WITHOUT = """Commands:
+  mcp           Run the stdio MCP server
+  doctor        Check permissions, test and connect"""
 
 
 @requires_posix_bash
-def test_connects_tests_and_ends_with_one_done_line(tmp_path: Path) -> None:
-    fake = _fake_driver(tmp_path, NEW, "Claude Code: connected\nCodex: not installed")
+@pytest.mark.parametrize("help_text", [NEW, ONE_LINE])
+def test_connects_tests_and_ends_with_one_done_line(tmp_path: Path, help_text: str) -> None:
+    fake = _fake_driver(tmp_path, help_text, "Claude Code: connected\nCodex: not installed")
     result, calls = _run(tmp_path, fake)
     assert result.returncode == 0, result.stderr
     assert "Claude Code: connected" in result.stdout
@@ -120,8 +134,9 @@ def test_failed_connect_falls_back_to_the_hints(tmp_path: Path) -> None:
 
 
 @requires_posix_bash
-def test_older_binary_without_connect_or_test_is_left_alone(tmp_path: Path) -> None:
-    fake = _fake_driver(tmp_path, "mcp, list-tools, mcp-config", "")
+@pytest.mark.parametrize("help_text", [WITHOUT, "Subcommands: mcp, list-tools, mcp-config"])
+def test_binary_without_connect_or_test_is_left_alone(tmp_path: Path, help_text: str) -> None:
+    fake = _fake_driver(tmp_path, help_text, "")
     result, calls = _run(tmp_path, fake)
     assert result.returncode == 0
     assert "FELL_THROUGH_TO_HINTS" in result.stdout
@@ -156,7 +171,7 @@ def test_no_test_skips_the_self_test(tmp_path: Path, flags: str, env: dict[str, 
 def test_permission_guide_needs_a_macos_terminal_outside_ci() -> None:
     block = _post_install_block()
     guard = next(line for line in block.splitlines() if "permissions grant" not in line and "Darwin" in line)
-    for needle in ('"$(uname -s)" == "Darwin"', "-t 0", "-t 1", '-z "${CI:-}"'):
+    for needle in ('"$NO_CONNECT" != "1"', '"$NO_PERMISSIONS" != "1"', '"$(uname -s)" == "Darwin"', "-t 0", "-t 1", '-z "${CI:-}"'):
         assert needle in guard
 
 

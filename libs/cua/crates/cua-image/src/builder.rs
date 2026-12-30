@@ -20,6 +20,7 @@ use cua_vmm::{
     Arch, ExecRequest, GuestExec, ImageSource, Probe, Runtime, SshAccess, SshExec, StartSpec,
 };
 
+use crate::cache::{CacheLock, LOCK_STALE};
 use crate::error::{ImageError, Result};
 use crate::layout::PackedImage;
 use crate::registry::RegistryClient;
@@ -105,8 +106,9 @@ pub fn render(step: &BuildStep, sudo: &str) -> Result<Option<String>> {
         }
         BuildStep::Layer(ImageLayer::UvInstall { packages }) => format!(
             "export PATH=\"/usr/local/bin:$HOME/.local/bin:$PATH\"; \
-             command -v uv >/dev/null 2>&1 || (curl -LsSf https://astral.sh/uv/install.sh | {sudo}env UV_INSTALL_DIR=/usr/local/bin sh) && \
+             {} && \
              {sudo}env PATH=\"$PATH\" uv pip install --system --break-system-packages {}",
+            crate::pinned::install_uv(sudo),
             quote_all(packages)
         ),
         BuildStep::Layer(ImageLayer::AppInstall { app_id }) => {
@@ -242,6 +244,16 @@ impl BuildOptions {
     }
 }
 
+/// Makes `out_dir` and holds its lock for the time of a build, which may put
+/// nothing there for hours: the cache cleanup would take it for an old one.
+fn claim_output(out_dir: &Path) -> Result<CacheLock> {
+    let lock = CacheLock::try_acquire(&out_dir.join(".lock"), LOCK_STALE)?;
+    lock.ok_or_else(|| ImageError::Build {
+        step: "prepare".into(),
+        detail: format!("another build is writing to {}", out_dir.display()),
+    })
+}
+
 struct Clock {
     start: Instant,
     last: Instant,
@@ -292,7 +304,7 @@ pub async fn build_vm(
         "build a VM image",
     )
     .map_err(cua_vmm::VmmError::from)?;
-    std::fs::create_dir_all(&opts.out_dir)?;
+    let _claim = claim_output(&opts.out_dir)?;
     let key = cua_vmm::cloudinit::ensure_ssh_key(
         &cua_vmm::host::cua_home().join("build").join("id_ed25519"),
     )
@@ -341,7 +353,7 @@ pub async fn build_vm(
         let st = qemu.load(&name)?;
         let disk = opts.out_dir.join(format!("disk-{}.qcow2", opts.arch.oci()));
         let _ = std::fs::remove_file(&disk);
-        cua_vmm::qemu::img::convert(&st.disk, &disk, true, None).await?;
+        cua_vmm::qemu::img::convert(&qemu.admitted_disk(&st.disk)?, &disk, true, None).await?;
         clock.lap("flatten + compress (qemu-img convert -c)");
         let (d, arch, out) = (disk.clone(), opts.arch.oci().to_string(), opts.out_dir.join(format!("containerdisk-{}", opts.arch.oci())));
         let image = tokio::task::spawn_blocking(move || crate::containerdisk::pack(&d, &arch, &out))
@@ -384,7 +396,7 @@ pub async fn build_container(
         "build a container image",
     )
     .map_err(cua_vmm::VmmError::from)?;
-    std::fs::create_dir_all(&opts.out_dir)?;
+    let _claim = claim_output(&opts.out_dir)?;
     let name = format!("cua-build-ctr-{:x}", std::process::id());
     let platform = format!("linux/{}", opts.arch.oci());
     rt.ensure_image(base, Some(&platform)).await?;
@@ -633,6 +645,28 @@ mod tests {
     use super::*;
     use crate::spec::{ImageRecipe, ImageResource};
 
+    /// The lock tells the cache cleanup, and another build, to keep off.
+    #[tokio::test]
+    async fn a_build_holds_the_lock_of_its_output() {
+        let d = tempfile::tempdir().unwrap();
+        let qemu = cua_vmm::qemu::QemuRuntime::new(cua_vmm::qemu::QemuConfig {
+            root: d.path().join("qemu"),
+            ..Default::default()
+        });
+        let opts = BuildOptions::new(d.path().join("out"));
+        let lock = opts.out_dir.join(".lock");
+        let other = CacheLock::try_acquire(&lock, LOCK_STALE);
+        let other = other.unwrap().unwrap();
+        let e = build_vm(&qemu, &d.path().join("none"), &[], &opts).await;
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("another build"), "{e}");
+        drop(other);
+        let mine = claim_output(&opts.out_dir).unwrap();
+        assert!(lock.exists());
+        drop(mine);
+        assert!(!lock.exists());
+    }
+
     #[test]
     fn spec_maps_to_ordered_steps() {
         let mut recipe = ImageRecipe {
@@ -671,6 +705,18 @@ mod tests {
             .unwrap();
         assert!(s.starts_with("if command -v bash"));
         assert!(!s.contains("sudo"));
+        let s = render(
+            &BuildStep::Layer(ImageLayer::UvInstall {
+                packages: vec!["requests".into()],
+            }),
+            "sudo -n ",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(s.contains(&crate::pinned::install_uv("sudo -n ")));
+        assert!(s.ends_with(
+            "fi && sudo -n env PATH=\"$PATH\" uv pip install --system --break-system-packages 'requests'"
+        ));
         let mut env = BTreeMap::new();
         env.insert("BAD-NAME".to_string(), "x".to_string());
         assert!(render(&BuildStep::Env(env), "").is_err());

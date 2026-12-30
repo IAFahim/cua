@@ -279,7 +279,7 @@ fn a_short_session_lands_in_sqlite_with_gaps_and_no_typed_keys() {
 
 #[test]
 fn video_pieces_are_listed_while_recording() {
-    if cua_driver_core::video_ffmpeg::find_ffmpeg().is_none() {
+    if cua_driver_core::recording::video::ffmpeg::find_ffmpeg().is_none() {
         eprintln!("skipped: no ffmpeg");
         return;
     }
@@ -323,7 +323,7 @@ fn video_pieces_are_listed_while_recording() {
 
 #[test]
 fn a_filter_graph_source_is_restamped_with_the_wall_clock() {
-    if cua_driver_core::video_ffmpeg::find_ffmpeg().is_none() {
+    if cua_driver_core::recording::video::ffmpeg::find_ffmpeg().is_none() {
         eprintln!("skipped: no ffmpeg");
         return;
     }

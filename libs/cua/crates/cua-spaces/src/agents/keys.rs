@@ -110,34 +110,14 @@ pub fn shell_value(shell: &std::path::Path, name: &str) -> Option<String> {
 /// Runs `script` in a login, interactive `shell` with stdin closed, stopped
 /// after [`SHELL_WAIT`]; what it printed.
 fn run_shell(shell: &std::path::Path, script: &str) -> Option<String> {
-    let mut child = std::process::Command::new(shell)
+    let child = std::process::Command::new(shell)
         .args(["-l", "-i", "-c", script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut out = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut out, &mut s);
-        String::from_utf8_lossy(&s).into_owned()
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < SHELL_WAIT => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    reader.join().ok()
+    super::output::output_within(child, SHELL_WAIT).map(|(_, out, _)| out)
 }
 
 /// Which of [`shell_allowed`] your login shell has set (names only), in one
@@ -622,8 +602,11 @@ impl AgentKeys {
     }
 
     /// A small item kept beside the keys (what a person chose, not a secret).
-    pub(crate) fn aux_load(&self, name: &str) -> Option<Vec<u8>> {
-        self.store.as_ref()?.load_secret(name).ok().flatten()
+    pub(crate) fn aux_load(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match &self.store {
+            Some(store) => store.load_secret(name).map_err(store_err),
+            None => Ok(None),
+        }
     }
 
     pub(crate) fn aux_save(&self, name: &str, bytes: &[u8]) -> Result<()> {
@@ -704,7 +687,7 @@ impl AgentKeys {
     /// Off unless they did: a saved Claude Code or ChatGPT sign-in then stays
     /// on This Mac, and other computers sign in themselves.
     pub fn copy_sign_in(&self) -> bool {
-        self.aux_load(COPY_SIGN_IN_ITEM).as_deref() == Some(b"on".as_slice())
+        matches!(self.aux_load(COPY_SIGN_IN_ITEM), Ok(Some(v)) if v == b"on")
     }
 
     /// Turns "Copy my sign-in to my other computers" on or off.
@@ -1536,6 +1519,10 @@ impl AgentKeys {
         if !todo.is_empty() {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(6))
+                // A redirect would carry `x-api-key` / `x-goog-api-key` on to
+                // whatever host it names (only `Authorization` is dropped on
+                // the way), and that host's answer says nothing of the key.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| Error::Agent(e.to_string()))?;
             let mut rejected: Vec<(String, u64)> = vec![];
@@ -2477,6 +2464,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_process_the_profile_leaves_running_does_not_hold_up_the_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // The profile starts an agent that keeps the shell's output open.
+        let shell = dir.path().join("fake-shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nsleep 20 &\nOPENAI_API_KEY=sk-test-0000-1234; export OPENAI_API_KEY\nshift 3\nexec /bin/sh -c \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            shell_value(&shell, "OPENAI_API_KEY").as_deref(),
+            Some("sk-test-0000-1234")
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
     #[test]
     fn app_methods_answer_the_report_without_values() {
         let (keys, dir) = temp_keys();
@@ -3139,6 +3147,32 @@ mod tests {
             .unwrap()
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider's redirect is no answer about the key, and the key goes to no other host.
+    #[tokio::test]
+    async fn a_key_check_never_follows_a_redirect_with_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (elsewhere, hits) = provider().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = CheckEndpoints::all_at(&format!("http://{}/", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut vec![0u8; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {elsewhere}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let (keys, dir) = temp_keys();
+        keys.set("anthropic", None, "sk-ant-moved-4444-abcd")
+            .unwrap();
+        keys.set("google", None, "AIza-moved-5555-wxyz").unwrap();
+        let report = keys.recheck(&ep).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(report.keys.iter().all(|k| !k.expired), "nobody refused it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

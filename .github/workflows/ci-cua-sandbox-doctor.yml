@@ -15,6 +15,7 @@ on:
       - "libs/cua-spacesd/**"
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua/crates/cua-cli/**"
@@ -26,6 +27,9 @@ on:
       - ".github/actions/fetch-under-test/**"
       - ".github/actions/linux-rust-prep/**"
       - ".github/workflows/ci-cua-sandbox-doctor.yml"
+      # The overlay builds release binaries. Keep shared fixtures, but skip
+      # standalone Rust integration tests, which Cargo builds only for tests.
+      - "!libs/cua-driver/rust/crates/*/tests/*.rs"
       # Docs and the docs linter run in ci-cua-sandbox-action.yml only.
       - "!.github/actions/cua-sandbox/lint-docs-yaml.py"
       - "!**/*.md"
@@ -37,6 +41,7 @@ on:
       - "libs/cua-spacesd/**"
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/crates/cua-driver/**"
+      - "libs/cua-driver/rust/crates/cua-driver-live/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/**"
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua/crates/cua-cli/**"
@@ -48,6 +53,7 @@ on:
       - ".github/actions/fetch-under-test/**"
       - ".github/actions/linux-rust-prep/**"
       - ".github/workflows/ci-cua-sandbox-doctor.yml"
+      - "!libs/cua-driver/rust/crates/*/tests/*.rs"
       # Docs and the docs linter run in ci-cua-sandbox-action.yml only.
       - "!.github/actions/cua-sandbox/lint-docs-yaml.py"
       - "!**/*.md"
@@ -99,7 +105,6 @@ jobs:
       - uses: ./.github/actions/build-cua-under-test
         with:
           components: ${{ matrix.component }}
-          cache-key: cua-under-test-${{ matrix.component }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: under-test-${{ matrix.component }}

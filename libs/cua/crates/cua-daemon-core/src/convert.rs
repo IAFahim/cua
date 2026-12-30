@@ -140,9 +140,17 @@ pub fn dur(d: Duration) -> pbjson_types::Duration {
 }
 
 #[allow(dead_code)] // used by the server feature
+///
+/// Capped at [`MAX_WIRE_DURATION`]: callers add it to the current time, and
+/// a time past what the system clock can hold is a panic. A lifetime like
+/// that would also be saved, and panic again on every later look at it.
 pub fn from_dur(d: &pbjson_types::Duration) -> Duration {
-    Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32)
+    Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32).min(MAX_WIRE_DURATION)
 }
+
+/// The longest duration taken from the wire: 100 years, which means "for
+/// good" to every caller.
+pub const MAX_WIRE_DURATION: Duration = Duration::from_secs(100 * 365 * 86_400);
 
 /// Record → wire.
 pub fn info_to_pb(r: &SandboxRecord) -> pb::Sandbox {
@@ -477,6 +485,44 @@ mod parity_tests {
             !create_request_from_pb(pb::CreateSandboxRequest::default())
                 .unwrap()
                 .forkable
+        );
+    }
+
+    #[test]
+    fn options_from_fills_catalog_os_when_request_omits_it() {
+        let make = |image: &str, os: Option<&str>| {
+            let req = crate::CreateRequest {
+                location: Some("local".into()),
+                image: image.into(),
+                os: os.map(str::to_string),
+                ..Default::default()
+            };
+            crate::runtime::options_from(
+                req,
+                cua_sandbox_core::ProviderKind::Local,
+                cua_sandbox_core::placement::Kind::Auto,
+                cua_sandbox_core::placement::Runtime::Auto,
+            )
+            .unwrap()
+            .os
+        };
+        for (image, want) in [
+            ("ghcr.io/trycua/windows:11", "windows"),
+            ("vm:ghcr.io/trycua/windows:11", "windows"),
+            ("ghcr.io/trycua/windows:10", "windows"),
+            ("ghcr.io/trycua/windows:2022", "windows"),
+            ("ghcr.io/trycua/windows:2025", "windows"),
+            ("ghcr.io/trycua/macos:26", "macos"),
+            ("lume:ghcr.io/trycua/macos:26", "macos"),
+            ("disk:/tmp/windows.qcow2", "linux"),
+            ("python:3.12-slim", "linux"),
+        ] {
+            assert_eq!(make(image, None), want, "image={image}");
+            assert_eq!(make(image, Some("   ")), want, "blank os image={image}");
+        }
+        assert_eq!(
+            make("registry.example/custom:1", Some("windows")),
+            "windows"
         );
     }
 

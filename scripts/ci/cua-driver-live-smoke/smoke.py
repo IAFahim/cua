@@ -8,7 +8,6 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
   * the act-by-element_token loop (snapshot, click a token, fresh snapshot),
   * `since` (a diff against an earlier snapshot, and `no change`),
   * run_steps (one batch with an end-of-batch observation),
-  * run_script (listed by default; a script loop clicks by token; no I/O),
   * set_value on a drop-down combo box and on an editable combo box,
   * set_value on a multiline native edit (Windows): the row lists set_value
     and the app's TextChanged handler sees the lines; on a 3-character text
@@ -17,13 +16,12 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
     refused as option_not_found and leaves no popup behind,
   * display_only previews (and plain screenshot-only reads) keep the agent's
     element tokens valid,
-  * with --check-live, the live stdio host (`cua-driver mcp --pid`, or the
-    spelling --live-command names) serves only `computer`, can publish a
+  * with --check-live, the live stdio host (`cua-driver mcp --pid`) serves only `computer`, can publish a
     preview, interrupt a batch, revoke access and hover with the
     appropriate pointer. Bare `cua-driver mcp` switches `computer` between
     two more fixtures with `apps`; a view of one never acts on the other,
-    and a recording started through its `recording` tool keeps `computer`'s
-    clicks.
+    and the individual recording controls on that connection capture
+    `computer`'s clicks.
 
 Also checked: an element_token alone (no pid) acts and a stale one is
 refused as `stale_element_token`. Those are required: each is `pass` or
@@ -66,13 +64,13 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, live_command=("mcp",), desktop=False):
+    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, desktop=False):
         if desktop:
             command = ["mcp"]
         elif live_pid is None:
-            command = ["mcp", "--socket", socket]
+            command = ["mcp", "--legacy-mcp", "--socket", socket]
         else:
-            command = [*live_command, "--pid", str(live_pid)]
+            command = ["mcp", "--pid", str(live_pid)]
         if foreground:
             command.append("--foreground")
         self.proc = subprocess.Popen(
@@ -239,7 +237,7 @@ def start_daemon(driver, socket, env, log):
         if daemon.poll() is not None:
             raise RuntimeError(f"daemon exited with {daemon.returncode} during startup")
         probe = subprocess.run(
-            [driver, "--socket", socket, "call", "get_config", "{}"],
+            [driver, "call", "--socket", socket, "get_config", "{}"],
             capture_output=True,
             env=env,
         )
@@ -434,12 +432,8 @@ def run_checks(smoke):
     display_only_check(smoke)
 
     # 7b. Lean-read ergonomics from the v035 bench: since:"latest", a bare row
-    # number as element_token (one read only), run_steps observe:true,
-    # zoom x/y/width/height.
+    # number as element_token (one read only), run_steps observe:true.
     lean_read_ergonomics_check(smoke)
-
-    # 7c. run_script is on by default: listed, runs a loop, has no I/O.
-    run_script_check(smoke)
 
     # 8. The drop-down combo with delivery_mode foreground (last because a
     # broken route may leave a popup open), then a click by token must still
@@ -592,7 +586,7 @@ def live_desktop_check(smoke, log):
             raise RuntimeError(f"fixture counts never appeared: {before}")
         desktop = smoke.open_session(desktop=True)
         tools = [tool["name"] for tool in desktop.request("tools/list", {})["result"]["tools"]]
-        if tools[:2] != ["apps", "computer"]:
+        if sorted(tools) != ["apps", "browser", "computer"]:
             raise RuntimeError(f"the desktop surface lists {tools}")
         computer(desktop, {}, refusal="No app selected. Use apps to select an app.")
         listed = tool_text(desktop, "apps", {})
@@ -614,13 +608,14 @@ def live_desktop_check(smoke, log):
         if refused != [0, 0]:
             raise RuntimeError(f"a view of A dispatched input after the switch: {refused}")
         recording = (smoke.out / "desktop-recording").resolve()
-        start = {"action": "start_recording", "arguments": {"output_dir": str(recording)}}
-        tool_text(desktop, "recording", start)
+        # The packed host forwards individual registry calls without listing
+        # them. Keep the recording and computer actions on the same connection.
+        tool_text(desktop, "start_recording", {"output_dir": str(recording)})
         view = computer(desktop, {"window": wb})
         plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": f"Count: {before[1] + 1}"}]}
         if computer(desktop, plan)["completed"] != 2:
             raise RuntimeError("missing click or expectation receipt on B")
-        tool_text(desktop, "recording", {"action": "stop_recording", "arguments": {}})
+        tool_text(desktop, "stop_recording", {})
         recorded = [
             json.loads((turn / "action.json").read_text(encoding="utf-8")).get("tool")
             for turn in sorted(recording.glob("turn-*"))
@@ -658,12 +653,12 @@ def live_hover_check(smoke, *, foreground):
         # Use the window margin for the background probe. Leaving a button
         # can animate its style as the next session takes its first image.
         point = [frame["x"] + frame["w"] // 2, frame["y"] + frame["h"] // 2] if foreground else [1, 1]
-        before = smoke.call("get_cursor_position", {}).structured
+        before = smoke.call("get_desktop_state", {"metadata_only": "pointer"}).structured
         view = computer(live, {"window": smoke.window_id})
         result = computer(live, {"view": view["view"], "actions": [{"hover": point}]})
         if result["completed"] != 1 or result["window"] != smoke.window_id or not result["view"]:
             raise RuntimeError("missing hover receipt or window view")
-        pos = smoke.call("get_cursor_position", {}).structured
+        pos = smoke.call("get_desktop_state", {"metadata_only": "pointer"}).structured
         rect = button["frame"]
         if not foreground:
             if (pos["x"], pos["y"]) != (before["x"], before["y"]):
@@ -829,7 +824,7 @@ def bare_row_problems(smoke):
 
 
 def lean_read_ergonomics_check(smoke):
-    check = "since:latest, bare row token, run_steps observe:true, zoom x/y/width/height, scroll dy"
+    check = "since:latest, bare row token, run_steps observe:true, scroll dy"
     problems = bare_row_problems(smoke)
     smoke.read()
     latest = smoke.read(since="latest")
@@ -862,10 +857,6 @@ def lean_read_ergonomics_check(smoke):
         )
 
     smoke.read()
-    zoom = smoke.call("zoom", {"pid": smoke.pid, "window_id": smoke.window_id,
-                               "x": "0", "y": "0", "width": "120", "height": "60"})
-    if zoom.is_error and "unknown argument" in zoom.text:
-        problems.append(f"zoom x/y/width/height -> {zoom.first_line()}")
     scrolled = smoke.call("scroll", {"pid": smoke.pid, "window_id": smoke.window_id,
                                      "x": 40, "y": 40, "dy": "3"})
     if scrolled.is_error and ("unknown argument" in scrolled.text or "dx/dy" in scrolled.text):
@@ -878,47 +869,7 @@ def lean_read_ergonomics_check(smoke):
         f"since=latest -> {latest.structured.get('since_status')}; click element_token "
         f"{row_args['element_token']!r} + window_id -> Count moved; a bare row lands after one "
         f"read and is refused as stale_bare_row after a re-read; observe:true -> "
-        f"{observed.get('since_status')}; zoom x/y/width/height -> "
-        f"{'ok' if not zoom.is_error else zoom.first_line()}",
-    )
-
-
-def run_script_check(smoke):
-    """run_script is listed by default, a script clicks Increment twice in a
-    loop, and the sandbox has no require, process or fetch."""
-    check = "run_script: listed by default, loop of clicks, sandboxed"
-    problems = []
-    listed = smoke.mcp.request("tools/list", {})
-    names = {t.get("name") for t in (listed.get("result") or {}).get("tools") or []}
-    if "run_script" not in names:
-        problems.append("tools/list lacks run_script")
-
-    state = smoke.read()
-    before = count_value(tree(state))
-    increment = find_row(tree(state), BUTTON, "Increment")
-    if before is None or increment is None:
-        problems.append("fixture Increment row or Count label not found")
-    else:
-        script = (
-            f"const app = await cua.getApp({{pid: {smoke.pid}, windowId: {smoke.window_id}}});\n"
-            f"for (let i = 0; i < 2; i++) await app.click({json.dumps(token(state, increment))});\n"
-            "return {sandbox: [typeof require, typeof process, typeof fetch].join(',')};"
-        )
-        ran = smoke.call("run_script", {"script": script, "timeout_ms": 30000})
-        value = (ran.structured or {}).get("value") or {}
-        if ran.is_error:
-            problems.append(f"run_script -> {ran.text[:600]!r}")
-        elif value.get("sandbox") != "undefined,undefined,undefined":
-            problems.append(f"sandbox exposes {value.get('sandbox')!r}")
-        after = smoke.wait_for_text(f"Count: {before + 2}")
-        if f"Count: {before + 2}" not in tree(after):
-            problems.append(f"Count went {before} -> {count_value(tree(after))}, expected {before + 2}")
-    smoke.record(
-        check,
-        "fail" if problems else "pass",
-        "; ".join(problems)
-        or f"listed; 2 clicks in a script loop moved Count {before} -> {before + 2}; "
-        "require/process/fetch undefined",
+        f"{observed.get('since_status')}",
     )
 
 
@@ -932,13 +883,13 @@ def unknown_option_check(smoke):
     args = {"pid": smoke.pid, "element_token": token(state, combo), "value": "Purple"}
     result = smoke.call("set_value", args)
     fresh = smoke.read()
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     if not result.is_error:
         status, evidence = "bug", f"set_value 'Purple' reported success: {result.first_line()}"
     elif shown and shown.group(0) not in tree(fresh):
         status, evidence = "bug", f"refused ({result.first_line()}) but the label changed"
-    elif code != "option_not_found":
-        status, evidence = "not_possible", f"refused with code {code!r}: {result.first_line()}"
+    elif reason != "option_not_found":
+        status, evidence = "not_possible", f"refused with reason {reason!r}: {result.first_line()}"
     else:
         status, evidence = "pass", f"option_not_found: {result.first_line()}"
     smoke.record(check, hard(status), evidence)
@@ -989,11 +940,11 @@ def limited_edit_check(smoke):
         return
     args = {"pid": smoke.pid, "element_token": token(state, row), "value": "abcdef"}
     result = smoke.call("set_value", args)
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     if not result.is_error:
         status, evidence = "fail", f"reported success: {result.first_line()}"
-    elif code != "write_not_applied":
-        status, evidence = "fail", f"refused with code {code!r}: {result.first_line()}"
+    elif reason != "write_not_applied":
+        status, evidence = "fail", f"failed with reason {reason!r}: {result.first_line()}"
     else:
         status, evidence = "pass", f"write_not_applied: {result.first_line()}"
     smoke.record(check, status, evidence)
@@ -1013,12 +964,12 @@ def empty_combo_check(smoke):
             "delivery_mode": "foreground"}
     result = smoke.call("set_value", args)
     fresh = smoke.read()
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     problems = []
     if not result.is_error:
         problems.append(f"reported success: {result.first_line()}")
-    elif code != "option_not_found":
-        problems.append(f"refused with code {code!r}, expected 'option_not_found': "
+    elif reason != "option_not_found":
+        problems.append(f"refused with reason {reason!r}, expected 'option_not_found': "
                         f"{result.first_line()}")
     if "Empty: none" not in tree(fresh):
         problems.append("the Empty label changed")
@@ -1120,12 +1071,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--driver", required=True, help="path to the cua-driver binary")
     parser.add_argument("--check-live", action="store_true", help="also exercise the live MCP host")
-    parser.add_argument(
-        "--live-command",
-        default="mcp",
-        choices=["mcp", "mcp --live", "live"],
-        help="the spelling that starts the live host with --pid (the older two are aliases)",
-    )
     parser.add_argument("--out", required=True, help="artifact directory")
     options = parser.parse_args()
     # Tool text carries non-ASCII marks; a Windows console is cp1252.
@@ -1153,7 +1098,7 @@ def main():
 
     def open_session(*, live_pid=None, foreground=False, desktop=False):
         mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, foreground=foreground,
-                  live_command=options.live_command.split(), desktop=desktop)
+                  desktop=desktop)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()

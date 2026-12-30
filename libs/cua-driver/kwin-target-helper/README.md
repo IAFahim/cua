@@ -11,6 +11,30 @@ Protocol 2 adds an **input gate** that binds Cua Driver's input to one exact
 window. The helper never creates, injects, or changes input, and it exposes no
 window activation.
 
+## SteamOS Desktop Mode
+
+On x86-64 SteamOS with Plasma 6, put a C++20 `g++` toolchain on your path
+and run `./steamos.sh --install` as your desktop user. The script downloads
+development headers into a temporary directory, checks package versions and
+SHA-256 digests against pacman, and links against SteamOS libraries. If
+pacman's repository and installed versions differ, use matching SteamOS
+packages before building. The base system stays read-only.
+
+The script installs the effect under `~/.local/lib/cua-driver/qt6` and adds
+that path to the user service for KWin alone. It leaves capture off on a
+fresh install. At your next Plasma login, run `cua-driver kwin-capture on`
+if you want desktop capture and the helper. Confirm protocol 2 with
+`cua-driver kwin-capture status`. Foreground input may bring up a separate
+Remote Desktop prompt on the physical desktop. Check the target window
+before retrying a timed-out action.
+
+Rebuild after KWin or Qt upgrades. To remove the installation, run
+`cua-driver kwin-capture off` and then `./steamos.sh --uninstall`.
+If the service already sets `QT_PLUGIN_PATH`, build with
+`./steamos.sh --build <directory>` and add that directory to your existing
+path. To test discovery without affecting the desktop, run
+`tests/steamos.sh /absolute/path/to/cua-driver`.
+
 ## Requirements
 
 - KDE Plasma/KWin 6 with a matching KWin development package
@@ -68,7 +92,7 @@ The exported D-Bus surface:
 | Method | Since | Returns |
 |---|---|---|
 | `GetVersion()` | 1 | the protocol version |
-| `GetWindows()` | 1 | window snapshots (protocol 2 adds each window's KWin `uuid`) |
+| `GetWindows()` | 1 | window snapshots (protocol 2 adds each window's KWin `uuid`; current helpers also add `surface`, the client's surface including any shadow it draws) |
 | `GetPopups()` | optional on 2 | visible popups with a verified same-PID chain to their active top-level (UUID, parent UUID, PID and stacking order). Without this method the driver lists only top-level windows. |
 | `GetFocus(uuid)` | 2 | whether keyboard and pointer focus are on that window or its transients |
 | `ArmInput(uuid, client)` | 2 | an input gate id, or an error |

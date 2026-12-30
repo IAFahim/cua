@@ -77,6 +77,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::bundle::cli_name;
+use crate::cli::args::{SkillsCommand, SkillsFetchArgs};
+
 const SKILL_PACK_NAME: &str = "cua-driver";
 const STABLE_RELEASE_TAG_PREFIX: &str = "cua-driver-rs-v";
 const NIGHTLY_RELEASE_TAG_PREFIX: &str = "nightly-cua-driver-rs-v";
@@ -386,45 +389,31 @@ impl Agent {
 
 // ── Public dispatcher ─────────────────────────────────────────────────────
 
-pub fn run(subcommand: &str, flags: &[String]) {
-    let result = match subcommand {
-        "install" => install(flags, false),
-        "update" => install(flags, true),
-        "uninstall" => uninstall(flags),
-        "status" => status(),
-        "path" => print_path(),
-        other => {
-            eprintln!("Unknown skills subcommand: {other:?}");
-            eprintln!("Usage: cua-driver skills {{install|update|uninstall|status|path}}");
-            std::process::exit(64);
-        }
+pub fn run(command: SkillsCommand) {
+    let (name, result) = match command {
+        SkillsCommand::Install { fetch, force } => ("install", install(&fetch, force)),
+        SkillsCommand::Update(fetch) => ("update", install(&fetch, true)),
+        SkillsCommand::Uninstall { all } => ("uninstall", uninstall(all)),
+        SkillsCommand::Status => ("status", status()),
+        SkillsCommand::Path => ("path", print_path()),
     };
-    match result {
-        Ok(()) => {}
-        Err(e) => {
-            // `anyhow::Error`'s default Display only prints the outermost
-            // context. Use alternate Display so failures include the source
-            // URL and the underlying HTTP, extraction, or filesystem error.
-            eprintln!("cua-driver skills {subcommand}: {e:#}");
-            std::process::exit(1);
-        }
+    if let Err(e) = result {
+        // `anyhow::Error`'s default Display only prints the outermost
+        // context. Use alternate Display so failures include the source
+        // URL and the underlying HTTP, extraction, or filesystem error.
+        eprintln!("{} skills {name}: {e:#}", cli_name());
+        crate::cli::exit(1);
     }
 }
 
 // ── install / update ──────────────────────────────────────────────────────
 
-fn install(flags: &[String], force: bool) -> Result<()> {
-    let from_main = flags.iter().any(|f| f == "--from=main")
-        || (flags.iter().any(|f| f == "--from")
-            && flags
-                .iter()
-                .zip(flags.iter().skip(1))
-                .any(|(a, b)| a == "--from" && b == "main"));
-    let force = force || flags.iter().any(|f| f == "--force");
+fn install(fetch: &SkillsFetchArgs, force: bool) -> Result<()> {
+    let from_main = fetch.from.is_some();
     // `--all-platforms` opts INTO keeping LINUX.md / MACOS.md / WINDOWS.md
     // for every host. Default is host-only — only the matching platform's
     // doc is kept, the other two are skipped during fetch.
-    let all_platforms = flags.iter().any(|f| f == "--all-platforms");
+    let all_platforms = fetch.all_platforms;
 
     // Sweep the legacy `cua-driver-rs`-named pack out FIRST so the
     // post-install state has exactly one skill pack at the new name.
@@ -441,8 +430,9 @@ fn install(flags: &[String], force: bool) -> Result<()> {
         println!("✅ Skill pack at {}", local.display());
     } else {
         println!(
-            "✅ Skill pack already at {} (use `cua-driver skills update` to refresh)",
-            local.display()
+            "✅ Skill pack already at {} (use `{} skills update` to refresh)",
+            local.display(),
+            cli_name()
         );
     }
 
@@ -811,6 +801,7 @@ pub fn install_for_client_line(client: &str) -> Option<String> {
 }
 
 fn client_skills_line(client: &str, outcome: Result<ClientSkills>) -> Option<String> {
+    let cli = cli_name();
     match outcome {
         Ok(ClientSkills::Unsupported) => None,
         Ok(ClientSkills::Installed(links)) => {
@@ -825,22 +816,22 @@ fn client_skills_line(client: &str, outcome: Result<ClientSkills>) -> Option<Str
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(if links.iter().all(|(_, _, created)| !created) {
-                format!("cua-driver: the skill pack for {names} is already installed at {paths}.")
+                format!("{cli}: the skill pack for {names} is already installed at {paths}.")
             } else {
                 format!(
-                    "cua-driver: installed the skill pack for {names} at {paths} \
-                     (skip with --no-skills, remove with `cua-driver skills uninstall`)."
+                    "{cli}: installed the skill pack for {names} at {paths} \
+                     (skip with --no-skills, remove with `{cli} skills uninstall`)."
                 )
             })
         }
         Ok(ClientSkills::NotFound(labels)) => Some(format!(
-            "cua-driver: no {} folder found yet, so the skill pack was not installed. \
-             Run `cua-driver skills install` once the agent has started.",
+            "{cli}: no {} folder found yet, so the skill pack was not installed. \
+             Run `{cli} skills install` once the agent has started.",
             labels.join(" or ")
         )),
         Err(error) => Some(format!(
-            "cua-driver: could not install the skill pack for {client}: {error:#}. \
-             Run `cua-driver skills install` to retry."
+            "{cli}: could not install the skill pack for {client}: {error:#}. \
+             Run `{cli} skills install` to retry."
         )),
     }
 }
@@ -982,8 +973,7 @@ use std::io::Read;
 
 // ── uninstall ──────────────────────────────────────────────────────────────
 
-fn uninstall(flags: &[String]) -> Result<()> {
-    let remove_local = flags.iter().any(|f| f == "--all");
+fn uninstall(remove_local: bool) -> Result<()> {
     let mut removed_any = false;
     // Try BOTH the current name and the legacy `cua-driver-rs` name so a
     // user who installed under the old name and then `skills uninstall`s
@@ -1088,7 +1078,10 @@ fn status() -> Result<()> {
     if local.exists() && local.join("SKILL.md").exists() {
         println!("Local skill pack: {} ✅", local.display());
     } else {
-        println!("Local skill pack: not installed (`cua-driver skills install` to fetch)");
+        println!(
+            "Local skill pack: not installed (`{} skills install` to fetch)",
+            cli_name()
+        );
     }
     println!();
     println!("Agent links:");
@@ -1544,7 +1537,7 @@ mod tests {
 
         for required in [
             "`delivery_mode:\"foreground\"` is a user-visible takeover boundary",
-            "ordinary `move_cursor({x,y})` moves only this synthetic cursor",
+            "ordinary `hover({x,y})` moves only this synthetic cursor",
             "must not be used unless the user asked for",
             "do not retry automatically",
             "stop with the driver's refusal instead of silently escalating",

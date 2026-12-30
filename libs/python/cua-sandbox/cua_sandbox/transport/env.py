@@ -29,6 +29,7 @@ from cua_sandbox._sdk import (
     millis,
     native,
 )
+from cua_sandbox._teardown import run_all
 from cua_sandbox.transport.base import Transport, convert_screenshot
 
 if TYPE_CHECKING:
@@ -249,33 +250,34 @@ class EnvTransport(Transport):
         self._delegate: Optional[Transport] = None
         self._lock: Optional[asyncio.Lock] = None
         self._processes: Dict[int, Any] = {}
-        self._forwards: Dict[int, Any] = {}
+        #: By id() of the TunnelInfo, which is kept too: an id is reused after it.
+        self._forwards: Dict[int, tuple[TunnelInfo, Any]] = {}
         self._connected = False
+        self._closed = False
 
     # ── lifecycle ────────────────────────────────────────────────────────
 
     async def connect(self) -> None:
         # Daemon-agnostic: connecting never probes the guest.
         self._connected = True
+        self._closed = False
 
     async def disconnect(self) -> None:
         self._connected = False
-        for process in list(self._processes.values()):
-            try:
-                await process.detach()
-            except Exception:  # noqa: BLE001 - best effort on teardown
-                pass
-        self._processes.clear()
-        for forward in list(self._forwards.values()):
-            try:
-                await forward.close()
-            except Exception:  # noqa: BLE001
-                pass
-        self._forwards.clear()
+        self._closed = True  # a probe still running must not connect the fallback
+        processes, self._processes = self._processes, {}
+        forwards, self._forwards = self._forwards, {}
+        delegate, self._delegate = self._delegate, None
         self._client = None
-        if self._delegate is not None:
-            delegate, self._delegate = self._delegate, None
-            await delegate.disconnect()
+
+        async def close_forwards() -> None:
+            await run_all(
+                [process.detach for process in processes.values()]
+                + [forward.close for _info, forward in forwards.values()],
+                on_error=lambda error: logger.debug("Teardown step failed: %s", error),
+            )
+
+        await run_all([close_forwards, *([delegate.disconnect] if delegate else [])])
 
     @property
     def url(self) -> Optional[str]:
@@ -323,6 +325,7 @@ class EnvTransport(Transport):
                     booting = is_env_not_available(error)
                     if not booting and not isinstance(error, SpacesdNotAvailable):
                         raise
+                    self._require_open()
                     if booting and time.monotonic() < deadline:
                         await asyncio.sleep(delay)
                         delay = min(delay * 2, 5.0)
@@ -334,9 +337,16 @@ class EnvTransport(Transport):
                             type(self._fallback).__name__,
                         )
                         await self._fallback.connect()
+                        if self._closed:
+                            await self._fallback.disconnect()
+                        self._require_open()
                         self._delegate = self._fallback
                         return None
                     raise SpacesdNotAvailable(str(error)) from error
+
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("the sandbox was disconnected")
 
     async def _require_env(self, action: str) -> Any:
         client = await self._env_or_fallback()
@@ -494,7 +504,7 @@ class EnvTransport(Transport):
         )
         return httpx.Response(
             response.status,
-            headers={h.name: h.value for h in response.headers},
+            headers=[(h.name, h.value) for h in response.headers],
             content=bytes(response.body),
             request=httpx.Request(method, f"https://service.invalid{path}"),
         )
@@ -550,14 +560,14 @@ class EnvTransport(Transport):
                 sandbox_port,
                 url=url,
             )
-        self._forwards[id(info)] = forward
+        self._forwards[id(info)] = (info, forward)
         return info
 
     async def close_tunnel(self, info: "TunnelInfo") -> None:
         if self._delegate is not None:
             await self._delegate.close_tunnel(info)
             return
-        forward = self._forwards.pop(id(info), None)
+        _info, forward = self._forwards.pop(id(info), (None, None))
         if forward is not None:
             await forward.close()
 
@@ -578,7 +588,9 @@ class EnvTransport(Transport):
                 command=command, cols=cols, rows=rows, cwd=cwd, envs=envs
             )
         n = native()
-        windows = (self._environment or "").lower() == "windows"
+        # Without a hint (a sandbox reached by its URL) the guest says what it is.
+        family = self._environment or (await client.capabilities()).os_family or ""
+        windows = family.lower() == "windows"
         if windows:
             program = "powershell.exe"
             args = ["-NoLogo"] + (["-Command", command] if command else [])

@@ -43,8 +43,8 @@ fn png_mime_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "const": "image/png" })
 }
 
-fn primary_display_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({ "const": "primary" })
+fn display_id_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "minLength": 1 })
 }
 
 fn visual_regions_schema(_: &mut SchemaGenerator) -> Schema {
@@ -69,8 +69,12 @@ pub enum VisualCaptureSource {
         window_id: u64,
     },
     PrimaryDesktop {
-        #[schemars(schema_with = "primary_display_schema")]
+        #[schemars(schema_with = "display_id_schema")]
         display_id: String,
+    },
+    BrowserTab {
+        target_id: String,
+        tab_id: String,
     },
 }
 
@@ -455,7 +459,7 @@ impl std::fmt::Display for VisualContractValidationError {
         formatter.write_str(match self {
             Self::EmptyCaptureId => "capture_id must not be empty",
             Self::InvalidCaptureSource => {
-                "capture source must identify a positive window or the primary display"
+                "capture source must identify a window, desktop display, or browser tab"
             }
             Self::EmptyScreenshotReference => "screenshot reference must not be empty",
             Self::InvalidScreenshotDimensions => "screenshot dimensions must be positive",
@@ -556,10 +560,15 @@ impl ParseVisualRegionsOutput {
             return Err(VisualContractValidationError::EmptyCaptureId);
         }
         match &self.capture.source {
+            VisualCaptureSource::BrowserTab { target_id, tab_id }
+                if !nonempty(target_id) || !nonempty(tab_id) =>
+            {
+                return Err(VisualContractValidationError::InvalidCaptureSource);
+            }
             VisualCaptureSource::Window { pid, window_id } if *pid == 0 || *window_id == 0 => {
                 return Err(VisualContractValidationError::InvalidCaptureSource);
             }
-            VisualCaptureSource::PrimaryDesktop { display_id } if display_id != "primary" => {
+            VisualCaptureSource::PrimaryDesktop { display_id } if !nonempty(display_id) => {
                 return Err(VisualContractValidationError::InvalidCaptureSource);
             }
             _ => {}
@@ -827,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_sources_are_exact_window_or_primary_desktop() {
+    fn capture_sources_preserve_window_and_display_identifiers() {
         assert_eq!(
             serde_json::to_value(VisualCaptureSource::Window {
                 pid: 7,
@@ -843,8 +852,22 @@ mod tests {
             .unwrap(),
             json!({"kind":"primary_desktop","display_id":"primary"})
         );
-        let schema = serde_json::to_string(&schemars::schema_for!(VisualCaptureSource)).unwrap();
-        assert!(schema.contains("\"const\":\"primary\""));
+        let mut result = output();
+        for name in ["primary", "DP-2", " "] {
+            result.capture.source = VisualCaptureSource::PrimaryDesktop {
+                display_id: name.into(),
+            };
+            if name.trim().is_empty() {
+                assert_eq!(
+                    result.validate(),
+                    Err(VisualContractValidationError::InvalidCaptureSource)
+                );
+            } else {
+                result.validate().unwrap();
+                let source = serde_json::to_value(&result.capture.source).unwrap();
+                assert_eq!(source, json!({"kind":"primary_desktop", "display_id":name}));
+            }
+        }
     }
 
     #[test]

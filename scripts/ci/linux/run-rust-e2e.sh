@@ -17,7 +17,7 @@ usage() {
 Usage: run-rust-e2e.sh [--no-build]
 
 The caller must provide a real or virtual Linux desktop session. For a
-headless session, wrap this command in xvfb-run and dbus-run-session.
+headless X11 session, run this command through x11-session.sh.
 The contributor-facing command always runs the complete matrix.
 EOF
 }
@@ -35,14 +35,14 @@ case "$SUITE" in
   shared|native|capture|all|verify) ;;
   s1-perception)
     # Model-backed perception decision row. It is not part of `all`: it needs
-    # the published cua-perception catalog and the pinned Cua-S1-4B weights,
-    # which only .github/workflows/ci-cua-s1-weights.yml provisions.
+    # the pinned Cua-S1-4B weights, which only
+    # .github/workflows/ci-cua-s1-weights.yml provisions.
     if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
       echo "the s1-perception lane runs on X11 only" >&2
       exit 2
     fi
-    for required in CUA_E2E_PERCEPTION_CATALOG CUA_E2E_PERCEPTION_VERSION \
-        CUA_E2E_S1_PYTHON S1_BASE_MODEL_PATH S1_ADAPTER_PATH; do
+    for required in CUA_E2E_PERCEPTION_VERSION CUA_E2E_S1_PYTHON \
+        S1_BASE_MODEL_PATH S1_ADAPTER_PATH; do
       if [[ -z "${!required:-}" ]]; then
         echo "${required} is required for the s1-perception lane" >&2
         exit 2
@@ -130,31 +130,41 @@ if [[ ",${CUA_E2E_INPUT_BACKENDS}," == *,libei-portal,* ]]; then
   # GNOME and KDE retain DISPLAY for XWayland while the product route remains
   # native Wayland. Their representative lanes require the release-shipped
   # RemoteDesktop/libei adapter, so every cua-driver build/test in this runner
-  # must compile the same portal-input feature instead of falling back to wtype.
-  CARGO_DRIVER_FEATURE_ARGS=(--features portal-input)
+  # must compile the same portal features instead of falling back to wtype.
+  CARGO_DRIVER_FEATURE_ARGS=(--features portal-input,portal-capture)
 fi
 if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   export CUA_ATSPI_DEBUG=1
 fi
 
-if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" ]]; then
+if [[ -n "${WAYLAND_DISPLAY:-}" && -z "${DISPLAY:-}" \
+    && "${CUA_E2E_COMPOSITOR}" != gnome-mutter && "${CUA_E2E_COMPOSITOR}" != kwin ]]; then
   command -v wf-recorder >/dev/null || { echo "wf-recorder is required for native Wayland E2E videos" >&2; exit 1; }
   command -v grim >/dev/null || { echo "grim is required for native Wayland capture fallback" >&2; exit 1; }
   command -v wtype >/dev/null || { echo "wtype is required for native Wayland keyboard input" >&2; exit 1; }
 else
-  command -v ffmpeg >/dev/null || { echo "ffmpeg is required for X11 E2E trajectory videos" >&2; exit 1; }
+  # Mutter and KWin have no wlroots protocols: the driver encodes their frames
+  # with ffmpeg, as it does on X11.
+  command -v ffmpeg >/dev/null || { echo "ffmpeg is required for X11, GNOME, and KDE E2E trajectory videos" >&2; exit 1; }
 fi
 command -v ffprobe >/dev/null || { echo "ffprobe is required for E2E trajectory validation" >&2; exit 1; }
 command -v jq >/dev/null || { echo "jq is required for E2E ownership validation" >&2; exit 1; }
 
+test_runner=(cargo)
+if [[ -n "${CUA_E2E_DESKTOP:-}" ]]; then
+  # Only the hosted X11 jobs share these binaries. Wayland builds with
+  # different features and must keep using Cargo, including for preflight.
+  [[ -z "${WAYLAND_DISPLAY:-}" && ${#CARGO_DRIVER_FEATURE_ARGS[@]} == 0 && "$BUILD_FIXTURES" == 1 ]] ||
+    { echo "Desktop bundles require the hosted X11 lane" >&2; exit 1; }
+  helper="${REPO_ROOT}/scripts/ci/lib/desktop_e2e.py"
+  python3 "$helper" restore driver
+  python3 "$helper" restore tests
+  test_runner=(python3 "$helper" run)
+elif [[ "$BUILD_FIXTURES" == 1 ]]; then
+  (cd "${RUST_ROOT}" && cargo build --release --locked -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}")
+fi
+
 if [[ "${BUILD_FIXTURES}" == 1 ]]; then
-  if [[ "${CUA_E2E_PREBUILT_DRIVER:-0}" == 1 ]]; then
-    [[ ( "$SUITE" == native || "$SUITE" == capture ) && -z "${WAYLAND_DISPLAY:-}" &&
-       ${#CARGO_DRIVER_FEATURE_ARGS[@]} == 0 && -x "$CUA_TEST_DRIVER_BIN" ]] ||
-      { echo "Expected the X11 desktop driver for $SUITE" >&2; exit 1; }
-  else
-    (cd "${RUST_ROOT}" && cargo build --release --locked -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}")
-  fi
   case "${SUITE}" in
     shared)
       # Preflight and the foreground sentinel always use Electron.
@@ -215,10 +225,15 @@ for fixture in "${required_fixtures[@]}"; do
   fi
 done
 
+if [[ -n "${CUA_E2E_OPERATOR_SETUP:-}" ]]; then
+  echo "[SETUP] One-time grants of this desktop's user"
+  "${CUA_E2E_OPERATOR_SETUP}"
+fi
+
 FAILURE_COUNT=0
 
 run_report() {
-  (cd "${RUST_ROOT}" && cargo run -p cua-driver-testkit --bin cua-e2e-report -- \
+  (cd "${RUST_ROOT}" && "${test_runner[@]}" run -p cua-driver-testkit --bin cua-e2e-report -- \
     --declarations "${DECLARATIONS_FILE}" \
     --environment "${ENVIRONMENT_FILE}" \
     --results "${RESULTS_FILE}" \
@@ -234,7 +249,7 @@ fi
 
 echo "[PREFLIGHT] Linux desktop, fixture, AX, capture, and video"
 set +e
-(cd "${RUST_ROOT}" && cargo test -p cua-driver-e2e \
+(cd "${RUST_ROOT}" && "${test_runner[@]}" test -p cua-driver-e2e \
   "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
   --test e2e_environment_preflight_test -- \
   --ignored --exact canonical_e2e_environment_is_ready --nocapture --test-threads=1) \
@@ -264,22 +279,45 @@ run_test() {
   fi
 }
 
+record_overlay_limitation() {
+  local display_server="$1" reason="$2"
+  jq -n \
+    --arg display_server "${display_server}" \
+    --arg reason "${reason}" \
+    '{
+      schema: "cua-e2e-limitation-v1",
+      platform: "linux",
+      display_server: $display_server,
+      harness: "wayland-overlay",
+      test: "wayland-overlay-idle",
+      status: "not_applicable",
+      reason: $reason
+    }' > "${ARTIFACT_DIR}/wayland-overlay-idle-limitation.json"
+  echo "[LIMITATION] wayland-overlay-idle: ${reason}"
+}
+
 if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test protected-permission-prompt-socket \
-    cargo test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test permission_prompt_authorization_test -- --test-threads=1
-  run_test sdk-runtime-contract \
-    cargo test -p cua-driver-sdk --lib -- --test-threads=1
-  run_test sdk-runtime-configuration \
-    cargo test -p cua-driver-sdk --test runtime_configuration -- --test-threads=1
   run_test private-worker-lifecycle \
-    cargo test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test private_worker_test -- --test-threads=1
+fi
+
+# The GTK lane has room for the SDK checks during a full hosted run.
+# A standalone shared run (including quick PRs) still owns both checks.
+if [[ ( "${CUA_E2E_DESKTOP:-}" == all && "$SUITE" == native ) ||
+      ( "${CUA_E2E_DESKTOP:-}" != all && "$RUN_SHARED_CHECKS" == 1 ) ]]; then
+  run_test sdk-runtime-contract \
+    "${test_runner[@]}" test -p cua-driver-sdk --lib -- --test-threads=1
+  run_test sdk-runtime-configuration \
+    "${test_runner[@]}" test -p cua-driver-sdk --test runtime_configuration -- --test-threads=1
 fi
 
 if [[ "${SUITE}" == shared || "${SUITE}" == all || "${SUITE}" == verify ]]; then
   run_test shared-behavior-matrix \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test cross_platform_behavior_test -- \
       --ignored --exact shared_web_action_matrix_is_state_verified \
       --nocapture --test-threads=1
@@ -287,30 +325,37 @@ fi
 
 if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   run_test embedded-browser-routes \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test cross_platform_behavior_test -- \
       --ignored --exact embedded_browser_routes_are_exact_or_refused \
       --nocapture --test-threads=1
 fi
 if [[ "${RUN_SHARED_CHECKS}" == 1 ]]; then
   run_test chromium-tree-wake \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test chromium_tree_wake_linux_test -- \
       --ignored --nocapture --test-threads=1
 fi
 
 if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
   if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
-    run_test wayland-overlay-idle-no-overlay \
-      cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-        --test wayland_overlay_idle_test -- \
-        --ignored --exact no_overlay_flag_never_starts_wayland_overlay_thread \
-        --nocapture --test-threads=1
-    run_test wayland-overlay-idle-recovery \
-      cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
-        --test wayland_overlay_idle_test -- \
-        --ignored --exact wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity \
-        --nocapture --test-threads=1
+    if [[ "${CUA_E2E_COMPOSITOR}" == gnome-mutter ]]; then
+      # Mutter has no layer shell: GNOME Shell draws the cursor through the
+      # Shell helper, so the overlay thread these cases watch never starts.
+      record_overlay_limitation wayland \
+        "Mutter has no layer shell, so the driver's Wayland overlay thread never starts on GNOME; the Shell helper draws the agent cursor, which agent-cursor-showcase covers."
+    else
+      run_test wayland-overlay-idle-no-overlay \
+        "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+          --test wayland_overlay_idle_test -- \
+          --ignored --exact no_overlay_flag_never_starts_wayland_overlay_thread \
+          --nocapture --test-threads=1
+      run_test wayland-overlay-idle-recovery \
+        "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+          --test wayland_overlay_idle_test -- \
+          --ignored --exact wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity \
+          --nocapture --test-threads=1
+    fi
 
     # Native Wayland only, matching the condition under which this
     # fixture is built and required above. The XWayland lane exports
@@ -338,7 +383,7 @@ if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
         "${presentation_probe_status}" "${presentation_probe}")"
       if [[ "${presentation_probe_result}" == ready ]]; then
         run_test wayland-presentation-latency \
-          cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+          "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
             --test wayland_presentation_latency_test -- \
             --ignored --nocapture --test-threads=1
       elif [[ "${presentation_probe_result}" != error ]]; then
@@ -376,38 +421,27 @@ if [[ "${SUITE}" == native || "${SUITE}" == all ]]; then
     # X11 never starts the Wayland layer-shell overlay thread, so its absence
     # there proves nothing about --no-overlay. Record the limitation instead
     # of reporting a vacuous pass.
-    limitation="The Wayland overlay lifecycle cases need a native Wayland session; X11 cannot start the layer-shell overlay thread."
-    jq -n \
-      --arg reason "${limitation}" \
-      '{
-        schema: "cua-e2e-limitation-v1",
-        platform: "linux",
-        display_server: "x11",
-        harness: "wayland-overlay",
-        test: "wayland-overlay-idle",
-        status: "not_applicable",
-        reason: $reason
-      }' > "${ARTIFACT_DIR}/wayland-overlay-idle-limitation.json"
-    echo "[LIMITATION] wayland-overlay-idle: ${limitation}"
+    record_overlay_limitation x11 \
+      "The Wayland overlay lifecycle cases need a native Wayland session; X11 cannot start the layer-shell overlay thread."
   fi
   run_test agent-cursor-showcase \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test agent_cursor_showcase_test -- \
       --ignored --nocapture --test-threads=1
   run_test gtk3-native-harness \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test harness_gtk3_test -- \
       --ignored --nocapture --test-threads=1
   if [[ -z "${WAYLAND_DISPLAY:-}" || -n "${DISPLAY:-}" ]]; then
     run_test gtk4-target-selection \
-      cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+      "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
         --test harness_gtk4_test -- \
         --ignored --nocapture --test-threads=1
   else
-    # The GTK4 selection fixture is explicitly X11-only. Native Sway runs
-    # headless pixman and cannot initialize its EGL renderer, so record the
-    # typed environment limitation instead of manufacturing a pass/failure.
-    limitation="X11-only GTK4 fixture is not run in native Wayland/Sway; GTK4 coverage runs in the canonical X11 lane."
+    # The GTK4 selection fixture is explicitly X11-only, and a headless
+    # software session cannot initialize its EGL renderer, so record the typed
+    # environment limitation instead of manufacturing a pass/failure.
+    limitation="X11-only GTK4 fixture is not run in native Wayland sessions; GTK4 coverage runs in the canonical X11 lane."
     jq -n \
       --arg reason "${limitation}" \
       '{
@@ -425,20 +459,20 @@ fi
 
 if [[ "${SUITE}" == capture || "${SUITE}" == all ]]; then
   run_test capture-contract \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test capture_contract_test -- \
       --ignored --nocapture --test-threads=1
   run_test desktop-scope \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test desktop_scope_linux_test -- \
       --ignored --nocapture --test-threads=1
   if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
     run_test x11-unpublished-pid \
-      cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+      "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
         --test x11_unpublished_pid_linux_test -- \
         --ignored --nocapture --test-threads=1
     run_test x11-foreground-restore \
-      cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+      "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
         --test x11_foreground_restore_linux_test -- \
         --ignored --nocapture --test-threads=1
   else
@@ -458,7 +492,7 @@ if [[ "${SUITE}" == capture || "${SUITE}" == all ]]; then
   fi
   if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
     run_test perception-capture-loop \
-      cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+      "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
         --test perception_capture_loop_test -- \
         --ignored --nocapture --test-threads=1
   else
@@ -484,7 +518,7 @@ fi
 
 if [[ "${SUITE}" == s1-perception ]]; then
   run_test perception-s1-decision-loop \
-    cargo test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
+    "${test_runner[@]}" test -p cua-driver-e2e "${CARGO_DRIVER_FEATURE_ARGS[@]}" \
       --test perception_s1_decision_loop_test -- \
       --ignored --nocapture --test-threads=1
 fi

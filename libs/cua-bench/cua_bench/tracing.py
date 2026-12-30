@@ -15,6 +15,15 @@ from datasets import Sequence, Value
 from PIL import Image
 
 
+def _jsonable(value: Any) -> Any:
+    """A value JSON has no type for: a numpy scalar as its number, else its repr.
+
+    Task code decides what an evaluation returns, and an event that cannot be
+    recorded must not fail a task that has been graded.
+    """
+    return value.item() if getattr(value, "ndim", None) == 0 else repr(value)
+
+
 class Tracing:
     """Lightweight trajectory tracing using Hugging Face Datasets.
 
@@ -62,7 +71,9 @@ class Tracing:
         # Serialize JSON as string; leave images as PIL for HF to ingest
         row = {
             "event_name": str(event_name),
-            "data_json": json.dumps(payload, ensure_ascii=False),
+            # ASCII escapes: Arrow cannot store half a surrogate pair, which model
+            # output can contain, and one such string would lose the whole trace.
+            "data_json": json.dumps(payload, default=_jsonable),
             "data_images": list(data_images or []),
             "trajectory_id": str(self._trajectory_id),
             "timestamp": datetime.utcnow().isoformat(timespec="milliseconds") + "Z",

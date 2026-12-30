@@ -6,9 +6,7 @@
 //! alone with `--no-skills`. Every run uses a throwaway home.
 
 use std::fs;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use tempfile::TempDir;
@@ -42,8 +40,16 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-            .arg("mcp-config")
+        self.run_driver(
+            Path::new(env!("CARGO_BIN_EXE_cua-driver")),
+            "mcp-config",
+            args,
+        )
+    }
+
+    fn run_driver(&self, driver: &Path, command: &str, args: &[&str]) -> Output {
+        let mut cmd = Command::new(driver);
+        cmd.arg(command)
             .args(args)
             .stdin(Stdio::null())
             .env("HOME", &self.home)
@@ -51,9 +57,8 @@ impl Sandbox {
             .env("APPDATA", self.home.join("AppData/Roaming"))
             .env("CUA_DRIVER_RS_HOME", &self.driver_home)
             .env("HERMES_HOME", &self.hermes_home)
-            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-            .output()
-            .expect("run cua-driver mcp-config")
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0");
+        cua_driver_testkit::retry_executable_file_busy(|| cmd.output()).expect("run driver")
     }
 
     #[cfg(unix)]
@@ -191,6 +196,32 @@ fn an_agent_that_is_not_on_this_computer_gets_a_hint_not_a_folder() {
     let line = only_line(&output);
     assert!(line.contains("no Claude Code folder found"), "{line}");
     assert!(line.contains("cua-driver skills install"), "{line}");
+    assert_nothing_installed(&sandbox);
+}
+
+#[test]
+fn skill_hints_use_the_invoked_driver() {
+    let sandbox = Sandbox::new();
+    let release = Path::new(env!("CARGO_BIN_EXE_cua-driver"));
+    let local = sandbox
+        .home
+        .join(format!("cua-driver-local{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(release, &local).unwrap();
+
+    for (driver, name) in [
+        (release, "cua-driver"),
+        (local.as_path(), "cua-driver-local"),
+    ] {
+        let hint = format!("`{name} skills install`");
+        let status = sandbox.run_driver(driver, "skills", &["status"]);
+        assert!(status.status.success(), "{}", stderr(&status));
+        assert!(stdout(&status).contains(&hint), "{}", stdout(&status));
+
+        let config = sandbox.run_driver(driver, "mcp-config", &["--client", "claude"]);
+        assert!(config.status.success(), "{}", stderr(&config));
+        let line = only_line(&config);
+        assert!(line.contains(&hint), "{line}");
+    }
     assert_nothing_installed(&sandbox);
 }
 
@@ -390,7 +421,8 @@ fn deepseek_harness_gets_a_cordis_patch_that_starts_this_driver() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(&["--client", "deepseek-harness", "--no-skills"]);
     assert!(output.status.success(), "{output:?}");
-    let patch: serde_yaml::Value = serde_yaml::from_str(&stdout(&output)).expect("stdout is YAML");
+    let patch: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&stdout(&output)).expect("stdout is YAML");
     let patches = patch.as_sequence().expect("a top-level list of patches");
     assert_eq!(patches.len(), 1, "{patch:?}");
     let rows = patches[0]["insert"].as_sequence().expect("an insert patch");
@@ -406,6 +438,6 @@ fn deepseek_harness_gets_a_cordis_patch_that_starts_this_driver() {
     assert_eq!(fs::canonicalize(command).unwrap(), driver);
     assert_eq!(
         config["args"],
-        serde_yaml::from_str::<serde_yaml::Value>("[mcp]").unwrap()
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>("[mcp]").unwrap()
     );
 }

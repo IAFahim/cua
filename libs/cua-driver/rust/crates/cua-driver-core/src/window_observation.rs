@@ -4,14 +4,36 @@
 //! The operator controls the window observation deadline. A result can
 //! contain only effects verified before it was sealed. The next authorized
 //! action can mention a later structural event without crediting either
-//! input. See cua-driver/models/desktop_state.tla.
+//! input. See cua-driver-live/models/desktop_state.tla.
 
-use crate::desktop_state::{desktop, DesktopState, Dispatch, Event};
+use crate::desktop_state::{desktop, DesktopMode, DesktopState, Dispatch, Event};
+use crate::pacing::{self, StepPacing, BATCH_PACING_ENV};
 use crate::post_action_wait::{self, PostActionWait};
-use crate::step_pacing::{self, StepPacing, BATCH_PACING_ENV};
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
+
+/// macOS can compare the current windows without waiting for a future one.
+/// The timeout bounds the independent suppression lease in every mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacReport {
+    Disabled,
+    Deferred,
+    Sample,
+    Wait(Duration),
+}
+
+/// What the adapter reported about windows during one action.
+#[derive(Default)]
+pub(crate) struct WindowReport {
+    /// A pixel fallback can supersede a failed AX attempt in the same action.
+    /// Only the final comparison determines which events are still unreported.
+    end: Mutex<Option<(u64, Instant)>>,
+    names_previous_open: AtomicBool,
+}
 
 /// Nested executors retain a continuous observer regardless of step index.
 pub async fn with_observer<F: Future>(future: F) -> F::Output {
@@ -27,7 +49,7 @@ impl Dispatch {
         } else {
             self.step.unwrap_or_default()
         };
-        step_pacing::resolve(role, env)
+        pacing::resolve(role, env)
     }
 
     /// Parse the existing per-call option only on platforms and tools
@@ -58,6 +80,51 @@ impl Dispatch {
             PostActionWait::None
         } else {
             requested
+        }
+    }
+
+    /// Foreground input has no implicit before/after inventory. Hosts can
+    /// still request full reports or read the window afterwards.
+    pub fn sample_windows(&self) -> bool {
+        self.mode == DesktopMode::Background
+            || pacing::full(std::env::var(BATCH_PACING_ENV).ok().as_deref())
+    }
+
+    pub fn macos_report(&self, timeout: Duration) -> MacReport {
+        self.mac_report(timeout, std::env::var(BATCH_PACING_ENV).ok().as_deref())
+    }
+
+    fn mac_report(&self, timeout: Duration, env: Option<&str>) -> MacReport {
+        if timeout.is_zero() || (self.mode == DesktopMode::Foreground && !pacing::full(env)) {
+            MacReport::Disabled
+        } else if self.wait == PostActionWait::None {
+            MacReport::Deferred
+        } else if pacing::full(env) {
+            MacReport::Wait(timeout.min(Duration::from_millis(95)))
+        } else if self.observer {
+            MacReport::Deferred
+        } else {
+            MacReport::Sample
+        }
+    }
+
+    /// A notification racing the final quiet read belongs to the detached
+    /// watch, even if it arrives before the registry finishes the receipt.
+    pub fn seal_window_report(&self, epoch: u64, until: Instant) -> Instant {
+        let Some(report) = &self.window_report else {
+            return until;
+        };
+        let mut end = report.end.lock().unwrap_or_else(|p| p.into_inner());
+        let deadline = end.map_or(until, |(_, prior)| until.min(prior));
+        *end = Some((epoch, deadline));
+        deadline
+    }
+
+    /// The adapter's own text names [`Self::previous_open`], so the receipt
+    /// does not mention it again.
+    pub fn name_previous_open(&self) {
+        if let Some(report) = &self.window_report {
+            report.names_previous_open.store(true, Ordering::Release);
         }
     }
 
@@ -98,6 +165,12 @@ impl ActionCursor {
         pid: Option<u64>,
         action: impl Future<Output = crate::protocol::ToolResult>,
     ) -> crate::protocol::ToolResult {
+        if DesktopMode::foreground() {
+            // A later isolated action cannot attribute a prior open across
+            // a foreground handoff.
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+            return action.await;
+        }
         let timeout = window_change_timeout();
         self.record(desktop(), owner, pid, timeout, action).await
     }
@@ -125,19 +198,22 @@ impl ActionCursor {
             Some(Event::Open(w) | Event::Modal(w)) if w.id != 0 => Some(w),
             _ => None,
         };
+        let report = (cfg!(any(target_os = "macos", test)) && pid != 0 && !timeout.is_zero())
+            .then(|| Arc::new(WindowReport::default()));
+        dispatch.window_report = report.clone();
         let mut result = dispatch.scope(action).await;
         if result.is_error != Some(true) && pid != 0 && !timeout.is_zero() {
+            let (epoch, until) = report
+                .as_ref()
+                .and_then(|report| *report.end.lock().unwrap_or_else(|p| p.into_inner()))
+                .unwrap_or_else(|| (state.snapshot().epoch, Instant::now() + timeout));
             *take() = Some(Previous {
                 owner: owner.map(str::to_owned),
                 pid,
-                epoch: state.snapshot().epoch,
-                until: Instant::now() + timeout,
+                epoch,
+                until,
             });
-            if result
-                .structured_content
-                .as_ref()
-                .is_some_and(|s| s.get("earlier_new_windows").is_some())
-            {
+            if report.is_some_and(|report| report.names_previous_open.load(Ordering::Acquire)) {
                 return result;
             }
             if let (Some(event), Some(crate::protocol::Content::Text { text, .. })) =
@@ -253,7 +329,7 @@ mod tests {
             context.wait_for("click", PostActionWait::Default, Some(" FULL ")),
             PostActionWait::Default
         );
-        for tool in ["expect", "move_cursor"] {
+        for tool in ["expect", "get_window_state"] {
             assert_eq!(
                 context.wait_for(tool, PostActionWait::Default, None),
                 PostActionWait::Default
@@ -277,7 +353,7 @@ mod tests {
                         assert_eq!(
                             plan,
                             if short {
-                                normal.min(step_pacing::BATCH_REPORT_WINDOW)
+                                normal.min(pacing::BATCH_REPORT_WINDOW)
                             } else {
                                 normal
                             }
@@ -292,6 +368,100 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn macos_compares_once_unless_the_host_or_observer_chooses_otherwise() {
+        use MacReport::*;
+        for step in [None, Some(StepPacing::Single), Some(StepPacing::Batched)] {
+            for observer in [false, true] {
+                let mut d = Dispatch::default();
+                d.step = step;
+                d.observer = observer;
+                let second = Duration::from_secs(1);
+                assert_eq!(
+                    d.mac_report(second, None),
+                    if observer { Deferred } else { Sample }
+                );
+                assert_eq!(
+                    d.mac_report(second, Some(" Full ")),
+                    Wait(Duration::from_millis(95))
+                );
+                let short = Duration::from_millis(35);
+                assert_eq!(d.mac_report(short, Some("full")), Wait(short));
+                d.wait = PostActionWait::None;
+                assert_eq!(d.mac_report(second, Some("full")), Deferred);
+                assert_eq!(d.mac_report(Duration::ZERO, None), Disabled);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_racing_the_quiet_read_is_not_lost_or_given_a_new_deadline() {
+        use crate::protocol::ToolResult;
+        let state = DesktopState::default();
+        let reports = ActionCursor::default();
+        let window = crate::desktop_state::Window { id: 9, pid: 7 };
+        let second = Duration::from_secs(1);
+        for expired in [false, true] {
+            reports
+                .record(&state, None, Some(7), second, async {
+                    let end = if expired {
+                        Instant::now() - second
+                    } else {
+                        Instant::now() + second
+                    };
+                    Dispatch::current().seal_window_report(state.snapshot().epoch, end);
+                    state.publish(Event::Modal(window));
+                    ToolResult::text("sent")
+                })
+                .await;
+            reports
+                .record(&state, None, Some(7), second, async {
+                    assert_eq!(
+                        Dispatch::current().previous_open(),
+                        (!expired).then_some(window)
+                    );
+                    ToolResult::text("next")
+                })
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_advances_the_last_reported_epoch_without_extending_the_watch() {
+        use crate::protocol::ToolResult;
+        let state = DesktopState::default();
+        let reports = ActionCursor::default();
+        let second = Duration::from_secs(1);
+        let first = crate::desktop_state::Window { id: 1, pid: 7 };
+        let later = crate::desktop_state::Window { id: 2, pid: 7 };
+        for expired in [false, true] {
+            reports
+                .record(&state, None, Some(7), second, async {
+                    let until = if expired {
+                        Instant::now() - second
+                    } else {
+                        Instant::now() + second
+                    };
+                    let dispatch = Dispatch::current();
+                    dispatch.seal_window_report(state.snapshot().epoch, until);
+                    state.publish(Event::Open(first));
+                    dispatch.seal_window_report(state.snapshot().epoch, Instant::now() + second);
+                    state.publish(Event::Open(later));
+                    ToolResult::text("fallback reported window 1")
+                })
+                .await;
+            reports
+                .record(&state, None, Some(7), second, async {
+                    assert_eq!(
+                        Dispatch::current().previous_open(),
+                        (!expired).then_some(later)
+                    );
+                    ToolResult::text("next")
+                })
+                .await;
         }
     }
 
@@ -333,6 +503,17 @@ mod tests {
                 .await;
             assert!(matches!(&next.content[0], Content::Text {text, ..} if text == "next"));
         }
+        // An adapter that names the window itself is not repeated.
+        let sent = || async { ToolResult::text("sent") };
+        reports.record(&state, None, Some(7), second, sent()).await;
+        state.publish(Event::Open(window));
+        let named = reports
+            .record(&state, None, Some(7), second, async {
+                Dispatch::current().name_previous_open();
+                sent().await
+            })
+            .await;
+        assert!(matches!(&named.content[0], Content::Text {text, ..} if text == "sent"));
         for (pid, timeout) in [(None, second), (Some(7), Duration::ZERO)] {
             reports
                 .record(&state, Some("caller"), pid, timeout, async {

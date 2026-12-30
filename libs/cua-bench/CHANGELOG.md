@@ -1,5 +1,188 @@
 # Changelog
 
+## [0.4.70](https://github.com/trycua/cua/compare/bench-v0.4.69...bench-v0.4.70) (2026-12-30)
+
+
+### Bug Fixes
+
+* **python,bench:** repair template copies, upload ownership checks, telemetry, grading and app launches ([#11347](https://github.com/trycua/cua/issues/11347)) ([0c6b7c9](https://github.com/trycua/cua/commit/0c6b7c9527747fda42bbd6f8a96f8726583dc28c))
+
+## [0.4.69](https://github.com/trycua/cua/compare/bench-v0.4.68...bench-v0.4.69) (2026-12-30)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.89 ([#11336](https://github.com/trycua/cua/issues/11336)) ([741c08d](https://github.com/trycua/cua/commit/741c08d1806d6cbbf7a910098f7c8e9954fb281d))
+
+## [0.4.68](https://github.com/trycua/cua/compare/bench-v0.4.67...bench-v0.4.68) (2026-12-30)
+
+
+### Bug Fixes
+
+* **security:** bump pyarrow to &gt;=26.0.1 for GHSA-9v8h-qqgm-4m35 ([#11328](https://github.com/trycua/cua/issues/11328)) ([4d56e9b](https://github.com/trycua/cua/commit/4d56e9b66aaeb6da40c49728ef0396e742a3cfa6))
+
+## [0.4.67](https://github.com/trycua/cua/compare/bench-v0.4.66...bench-v0.4.67) (2026-12-30)
+
+
+### Bug Fixes
+
+* **bench,sdk:** correct lost scores, unreachable traces and dropped input ([#11322](https://github.com/trycua/cua/issues/11322)) ([4568edd](https://github.com/trycua/cua/commit/4568edd170f78f87b7f319dc5a6afbbc49063232))
+
+## [0.4.66](https://github.com/trycua/cua/compare/bench-v0.4.65...bench-v0.4.66) (2026-12-29)
+
+
+### Bug Fixes
+
+* **lume,cua-bench:** never resume a stale VM state, and keep traces of failed runs ([#11302](https://github.com/trycua/cua/issues/11302)) ([9fa3edc](https://github.com/trycua/cua/commit/9fa3edcc472d815fbfc00acf727b5daea369d0f4))
+
+## [0.4.65](https://github.com/trycua/cua/compare/bench-v0.4.64...bench-v0.4.65) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-driver-bench:** grade unusable WinArena answers and keep benchmarks running ([#11263](https://github.com/trycua/cua/issues/11263)) ([25dfca6](https://github.com/trycua/cua/commit/25dfca6710fb7b1d4de7fce21503c5629a8e6a85))
+
+## [0.4.64](https://github.com/trycua/cua/compare/bench-v0.4.63...bench-v0.4.64) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** score every submission, keep finished results and report failed commands ([#11242](https://github.com/trycua/cua/issues/11242)) ([950eead](https://github.com/trycua/cua/commit/950eead1c3e1f5bd5291c0bce81b703132c7f971))
+
+## [0.4.63](https://github.com/trycua/cua/compare/bench-v0.4.62...bench-v0.4.63) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** bump cua-bench-workflows registry pin to [#11176](https://github.com/trycua/cua/issues/11176) ([#11190](https://github.com/trycua/cua/issues/11190)) ([7e6c54f](https://github.com/trycua/cua/commit/7e6c54f11caa4654e354add0129d94b2152b0b35))
+
+## [0.4.62](https://github.com/trycua/cua/compare/bench-v0.4.61...bench-v0.4.62) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** harden Azure Batch runs, agent scrolling, sessions and WinArena grading ([#11180](https://github.com/trycua/cua/issues/11180)) ([5cb87de](https://github.com/trycua/cua/commit/5cb87de82ef20b25152174ccc7bd302603df5468))
+
+## [0.4.61](https://github.com/trycua/cua/compare/bench-v0.4.60...bench-v0.4.61) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench:** stop false scores, deleted runs and hung agents ([#11176](https://github.com/trycua/cua/issues/11176)) ([6bce5d5](https://github.com/trycua/cua/commit/6bce5d555d964219e1c74d4f7855a3eb521dfd1f))
+
+## [0.4.60](https://github.com/trycua/cua/compare/bench-v0.4.59...bench-v0.4.60) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-s1,lumier,qemu-docker:** stop false scores, stop VMs cleanly and verify guest downloads ([#11144](https://github.com/trycua/cua/issues/11144)) ([05dc909](https://github.com/trycua/cua/commit/05dc909a9334f0275a643e88b53c4f66e6ad2fb7))
+
+## [0.4.59](https://github.com/trycua/cua/compare/bench-v0.4.58...bench-v0.4.59) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-bench,cua-s1:** harden command quoting, sandbox isolation, and S1 training/eval bounds ([#11094](https://github.com/trycua/cua/issues/11094)) ([7e9ed27](https://github.com/trycua/cua/commit/7e9ed27dde407e99a5e5bf51f47c1b63297d4a78))
+
+## [0.4.58](https://github.com/trycua/cua/compare/bench-v0.4.57...bench-v0.4.58) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.88 ([#11067](https://github.com/trycua/cua/issues/11067)) ([62cac05](https://github.com/trycua/cua/commit/62cac05b1a9088d02f3f1c34ecb0776010470274))
+
+## [0.4.57](https://github.com/trycua/cua/compare/bench-v0.4.56...bench-v0.4.57) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** isolate WinArena runs, grade infeasible tasks and verify downloads ([#10938](https://github.com/trycua/cua/issues/10938)) ([3ffe33b](https://github.com/trycua/cua/commit/3ffe33b70842af1851754f58ef90c4a224393693))
+
+## [0.4.56](https://github.com/trycua/cua/compare/bench-v0.4.55...bench-v0.4.56) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** verify downloads, keep tokens on their host and protect run state ([#10935](https://github.com/trycua/cua/issues/10935)) ([7f458bc](https://github.com/trycua/cua/commit/7f458bc6b8e678a679dc157c2a207660ab0f504b))
+
+## [0.4.55](https://github.com/trycua/cua/compare/bench-v0.4.54...bench-v0.4.55) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** make the trace viewer self-contained and escape trace data ([#10919](https://github.com/trycua/cua/issues/10919)) ([938a5e0](https://github.com/trycua/cua/commit/938a5e01c2dd0edf9619607e0fc8459082f70718))
+
+## [0.4.54](https://github.com/trycua/cua/compare/bench-v0.4.53...bench-v0.4.54) (2026-12-28)
+
+
+### Bug Fixes
+
+* **images:** remove the deprecated XFCE and Kasm images ([#10828](https://github.com/trycua/cua/issues/10828)) ([13837dd](https://github.com/trycua/cua/commit/13837dd7cf86d8e242e9f80d66132dd913effdec))
+
+## [0.4.53](https://github.com/trycua/cua/compare/bench-v0.4.52...bench-v0.4.53) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** harden KiCad submission packaging, run process cleanup, calibration, and remote sync ([#10811](https://github.com/trycua/cua/issues/10811)) ([3b2f6ae](https://github.com/trycua/cua/commit/3b2f6ae7ea634e25c4d1e204c167407a8581e427))
+
+## [0.4.52](https://github.com/trycua/cua/compare/bench-v0.4.51...bench-v0.4.52) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** bind WinArena QEMU QMP to private UNIX socket ([#10799](https://github.com/trycua/cua/issues/10799)) ([4c159f5](https://github.com/trycua/cua/commit/4c159f5eee8d955dee128c2bbdea3a2aca2d5350))
+* **cua-bench:** harden dataset registry pinning, WinArena container defaults, and trace server access ([#10808](https://github.com/trycua/cua/issues/10808)) ([aa3b268](https://github.com/trycua/cua/commit/aa3b268475c96d1f0ea368e04af81f7d8a3711e1))
+
+## [0.4.51](https://github.com/trycua/cua/compare/bench-v0.4.50...bench-v0.4.51) (2026-12-26)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.87 ([#10568](https://github.com/trycua/cua/issues/10568)) ([0209b7a](https://github.com/trycua/cua/commit/0209b7af8bb8c1fa4f62a39f3369496a82b5fdd3))
+
+## [0.4.50](https://github.com/trycua/cua/compare/bench-v0.4.49...bench-v0.4.50) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-bench:** replace retired o4-mini default judge model with gpt-5.6-terra ([#9211](https://github.com/trycua/cua/issues/9211)) ([014f782](https://github.com/trycua/cua/commit/014f782e613bd2789e9a9aaaaebf23bb5071659d))
+
+## [0.4.49](https://github.com/trycua/cua/compare/bench-v0.4.48...bench-v0.4.49) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.86 ([#10282](https://github.com/trycua/cua/issues/10282)) ([5f2d68e](https://github.com/trycua/cua/commit/5f2d68e6e5e39a0d887f0b550f20c2d9dc7fd01c))
+
+## [0.4.48](https://github.com/trycua/cua/compare/bench-v0.4.47...bench-v0.4.48) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.85 ([#10108](https://github.com/trycua/cua/issues/10108)) ([ab2b0dc](https://github.com/trycua/cua/commit/ab2b0dc38305686097e67666e617d26c94c569a7))
+
+## [0.4.47](https://github.com/trycua/cua/compare/bench-v0.4.46...bench-v0.4.47) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.84 ([#9985](https://github.com/trycua/cua/issues/9985)) ([db1545f](https://github.com/trycua/cua/commit/db1545f31c7345f5a89242a43f379058b6a22781))
+
+## [0.4.46](https://github.com/trycua/cua/compare/bench-v0.4.45...bench-v0.4.46) (2026-12-21)
+
+
+### Bug Fixes
+
+* **cua:** retire cua-agent package and remove workspace dependencies ([#9806](https://github.com/trycua/cua/issues/9806)) ([8efbf70](https://github.com/trycua/cua/commit/8efbf7065cc2f3a302331cc053cd9aebbef1e4c7))
+
+## [0.4.45](https://github.com/trycua/cua/compare/bench-v0.4.44...bench-v0.4.45) (2026-12-21)
+
+
+### Bug Fixes
+
+* **cua-sandbox:** accept cua-driver 0.83 ([#9941](https://github.com/trycua/cua/issues/9941)) ([7ca559e](https://github.com/trycua/cua/commit/7ca559e17d2962ede709a20dc7d77a0d62e78be9))
+
 ## [0.4.44](https://github.com/trycua/cua/compare/bench-v0.4.43...bench-v0.4.44) (2026-12-20)
 
 

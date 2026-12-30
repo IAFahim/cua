@@ -80,38 +80,13 @@ shrink. Use `CUA_E2E_BROWSER_BIN` with `CUA_E2E_BROWSER_NAME` only for a
 single-product diagnostic run. Every launched product also appends its
 CDP-reported product, version, protocol version, user agent, and exact source
 SHA to `browser-provenance.jsonl` beside the matrix report.
-On Linux the runner compiles `cua-driver` with `portal-input`, matching the
-published artifact so representative GNOME/KDE runs exercise the libei
+On Linux the runner compiles `cua-driver` with `portal-input,portal-capture`,
+matching the published artifact so representative GNOME/KDE runs exercise the libei
 fallback instead of a default-feature `wtype` refusal.
 
 For the test layout and the distinction between unit tests, shared harnesses,
 and native harnesses, see
 `libs/cua-driver/docs/test-harnesses-guide.md`.
-
-## Native pacman update test
-
-The `Arch native pacman updates` job in `ci-rust-linux.yml` checks package
-ownership with real pacman in a disposable Arch container. It packages the
-candidate under `/usr/lib/cua-driver-pacman-test`, verifies CLI and MCP update
-guidance through the installed binary and a symlink, and checks that an
-unmanaged copy retains vendor updates and channel selection. A fake `pacman`
-on `PATH` must not change either result. The job removes only its fixture
-package and retains source, binary, toolchain, and test evidence.
-
-To reproduce it, build `cua-driver` and `release_channel_cli_test` with
-`--locked --features portal-input` in a disposable Arch guest/container. Run
-as root with Xvfb and a session bus:
-
-```bash
-CUA_E2E_SOURCE_SHA=FULL_COMMIT_SHA CUA_E2E_UNRESTRICTED_GUI=1 \
-  xvfb-run -a dbus-run-session -- env CUA_PACMAN_TEST_DISPOSABLE=1 \
-  bash scripts/ci/linux/test-pacman-updates.sh \
-    CANDIDATE_BINARY INTEGRATION_TEST_BINARY NEW_EVIDENCE_DIRECTORY
-```
-
-The runner rejects existing fixture packages and payload paths. Do not run it
-on a user's host. This is package-update validation, not a Hyprland or Omarchy
-desktop certification, and it does not replace the desktop matrix.
 
 ## Desktop runners
 
@@ -130,7 +105,7 @@ never certify.
 | `libs/cua-driver/tests/runners/macos-lume/run-all.sh` | Logged-in, TCC-authorized Lume worker; every complete run includes the standalone-browser matrix | Canonical: macOS |
 | `scripts/ci/macos/run-rust-e2e.sh` | Called by the Lume wrapper and the hosted macOS script | Matrix implementation behind the macOS rows; refuses to run without the wrapper's unrestricted daemon |
 | `scripts/ci/run-rust-standalone-browser-e2e.sh`, `scripts/ci/windows/run-rust-standalone-browser-e2e.ps1` | `e2e-rust-standalone-browsers.yml`; the macOS Lume wrapper runs it as well | Scoped gate for browser-facing changes. Each OS builds the driver, test binary, report binary and Electron sentinel once. Linux X11 runs Chrome, Brave and Helium with `CUA_E2E_PREBUILT_DIR`. Windows runs Chrome and Edge with `-PrebuiltDir`. |
-| `scripts/ci/linux/run-rust-e2e-wayland.sh`, `run-rust-e2e-inject.sh` | `e2e-rust-linux-wayland.yml` (`sway`, `sway-xwayland`, `cua-compositor`, `niri`) | Scoped gate: native Wayland compositor lanes, kept separate from X11 |
+| `scripts/ci/linux/run-rust-e2e-wayland.sh`, `run-rust-e2e-inject.sh` | `e2e-rust-linux-wayland.yml` (`sway`, `sway-xwayland`, `cua-compositor`, `niri`, `gnome`, `kde`) | Scoped gate: native Wayland compositor lanes, kept separate from X11 |
 | `run-rust-e2e.sh` in a native Hyprland desktop, plus the allowlisted `hyprland_*` rows | Maintainer's prepared native Hyprland desktop | Scoped gate: native Hyprland; no automated lane |
 | `scripts/ci/macos/run-hosted-rust-e2e.sh` | `e2e-rust-macos.yml` with `mode=hosted` | Supporting: supplemental hosted macOS matrix; does not replace Lume |
 | `scripts/ci/linux/run-rust-e2e-desktop.sh` | Representative GNOME or KDE maintainer desktop | Supporting: environment coverage |
@@ -179,13 +154,20 @@ subsequent change in the PR review record.
 ### Automatic release gate
 
 Stable releases require a full green Linux, Windows, hosted macOS and
-standalone-browser gate on `main` before auto-merge. The required merge
-queue check repeats that decision on the queued tree. The
+standalone-browser gate on `main` before auto-merge. Release Please puts
+one metadata commit on the latest certified commit that contains the
+previous release's version sync and the pinned release tooling. The
 [certification check](../../.github/scripts/cua_driver_certification.py)
-accepts the newest applicable full gate from the past 14 days. It checks
-the successful run attempt's full-matrix step. A green no-op push cannot
-certify a release. Unrelated changes on `main` can carry evidence forward
-only across a complete comparison that leaves driver and gate inputs intact.
+requires a successful full-matrix step on that exact parent within 14 days.
+A newer failure on identical inputs invalidates the pass. Later driver
+changes on `main` can fail their own gate without blocking this release.
+The queue checks both the merge delta and the PR head, then verifies
+attribution from the previous tag through the PR head.
+
+The squash merge updates versions, lockfiles and the changelog on `main`.
+The [tagger](../../.github/scripts/tag_driver_release.py) rechecks the merged
+PR and tags its original head. The next changelog starts at the merge base
+of that tag and `main`, so it includes changes between the pin and the squash.
 
 For a stable tag or `rebuild_tag`, CD verifies the bot's merged release PR,
 the tag, the checked-out commit and the complete first-parent diff. Only the
@@ -249,8 +231,8 @@ cannot establish AX/UIA, capture, permission, video, fixture, or browser behavio
 The canonical runner's strict environment preflight still proves those before
 any behavioral rows.
 If `CUA_E2E_SOURCE_SHA` is set, the lightweight check fails when it differs
-from the checked-out SHA. For a hosted Linux X11 lane, enter its `xvfb-run` and
-`dbus-run-session` environment before running this check.
+from the checked-out SHA. For a hosted Linux X11 lane, run this check through
+`scripts/ci/linux/x11-session.sh`, which starts the same desktop.
 
 For desktop behavior, use a diagnostic lane only to narrow a failure. The
 complete Linux, Windows, and macOS runs at the stable exact candidate SHA
@@ -261,8 +243,15 @@ least 40 cells. The Electron job also covers the Windows WebView2 route and
 the checks independent of the action host. Filtered diagnostics and quick
 runs use one shared job and cannot issue a canonical certification.
 
-The Linux and Windows desktop jobs share the existing `cua-driver-e2e-shared`
-Rust cache per OS. Native, capture, installer and fast-link jobs only restore it.
+Desktop tests use `cua-driver-e2e-shared` per OS. Windows release builds read
+`cua-driver-e2e-browser`. The full gate's desktop driver build on `main` and
+self-contained browser builds can seed this family. Test-only builds only read it.
+Windows native splits WPF and the cursor and menu cases from WebView2 and
+WinUI3. Each shard builds its own fixtures and the Electron sentinel.
+On same-repository PRs, the hosted Windows desktop driver build, live smoke
+and native docs jobs can reuse one default-feature fast executable for the
+exact merge commit. The desktop job still packages its own run-bound bundle.
+Forks, merge groups, dispatches and release builds never import this artifact.
 A dispatch against a different reviewed SHA may restore the cache but cannot
 save it. Exact-ref branch dispatches save only in that branch's GitHub cache
 scope. Windows RDP parity replays cannot save a cache. The Electron fixture
@@ -283,7 +272,7 @@ with each measurement.
 | Runner                          | Session                                                            | Canonical command |
 | ------------------------------- | ------------------------------------------------------------------ | ----------------- |
 | `linux/run-rust-e2e.sh`         | Existing Linux X11 or Wayland desktop                              | no selector       |
-| `linux/run-rust-e2e-wayland.sh` | Headless native Sway, or nested niri with `CUA_E2E_WAYLAND_SESSION=niri` | no selector |
+| `linux/run-rust-e2e-wayland.sh` | Headless native Sway; nested niri, headless GNOME or headless KDE with `CUA_E2E_WAYLAND_SESSION=niri`, `gnome` or `kde` | no selector |
 | `linux/run-rust-e2e-inject.sh`  | Nested `cua-compositor` session                                    | no selector       |
 | `linux/run-rust-e2e-desktop.sh` | Existing representative Linux desktop                              | no selector       |
 | `windows/run-rust-e2e.ps1`      | Windows console/RDP user session                                   | `-RequireGui`     |
@@ -389,6 +378,31 @@ physical pixels, so at 1.5 they are 626x520 logical inside a 1280x720 output. Th
 0.6.0, which otherwise binds `linux-dmabuf` version 4 that a GPU-less niri does
 not offer.
 
+Run the GNOME and KDE lanes with `CUA_E2E_WAYLAND_SESSION=gnome` or `kde`. They
+use distribution packages, not a Nix shell: a desktop's Shell, portal backend,
+settings schemas and plugins have to match each other. The `Install` step of
+`e2e-rust-linux-wayland.yml` lists them. `gnome` runs on Ubuntu 24.04, whose
+GNOME Shell 46 is a release the driver's Shell helper supports (45 to 49), and
+`kde` on the current Ubuntu runner. Both start the compositor on one virtual
+1920x1080 monitor with its own session bus, AT-SPI bus, PipeWire, desktop portal
+and configuration directories, and touch nothing in the caller's home.
+
+- GNOME installs the bundled `winrects@cua` helper for that session, waits until
+  the Shell has finished starting, and closes the overview it opens in.
+- KWin needs a render node, since it serves captures only when it composites
+  with OpenGL. The workflow loads the kernel's `vgem` device for that. The
+  wrapper builds the Cua KWin helper against the installed KWin and loads it from
+  a private plugin directory.
+
+Input, and on KDE video too, goes through the desktop portal, which asks the user
+once. `setup-wayland-e2e-operator.sh` does what a user does: it runs
+`cua-driver kwin-capture on` on KDE, makes the driver open each portal dialog,
+and has `approve-portal-consent.py` press the real dialog's own button through
+its accessibility tree. The portal and its dialog are not stubbed, and a dialog
+that never opens or has changed fails the run. The restore tokens the portal
+hands out are copied into every test's isolated home, the way one user's later
+sessions share them.
+
 Every Wayland mode unsets inherited `WAYLAND_SOCKET`, `NIRI_SOCKET`,
 `SWAYSOCK`, `I3SOCK`, `HYPRLAND_INSTANCE_SIGNATURE`,
 `DBUS_SESSION_BUS_ADDRESS`, and `AT_SPI_BUS_ADDRESS` before it starts its
@@ -402,7 +416,7 @@ the host's activation, so run the wrapper from the Nix shells.
 Run the nested compositor wrapper through
 `nix develop .#cua-driver-inject-e2e`. This environment is experimental and
 proves only the private compositor-owned route. Use `run-rust-e2e-desktop.sh`
-for maintainer checks on representative GNOME, KDE, or real-Xorg sessions.
+for maintainer checks on an existing GNOME, KDE, or real-Xorg login.
 
 The GitHub-hosted Windows workflow is canonical when its strict preflight proves
 an interactive desktop. The workflow also accepts a runner label so maintainers
@@ -416,7 +430,7 @@ The canonical installers (`https://cua.ai/driver/install.sh` and `install.ps1`) 
 
 A stable release has exactly one path to users, and nobody dispatches anything along it:
 
-1. After full desktop certification on `main`, merging the Release Please pull request creates the `cua-driver-rs-v*` tag and a draft release.
+1. After the Release Please PR merges, the release App creates the `cua-driver-rs-v*` tag and a draft release at the PR head on its certified parent.
 2. The tag push runs `.github/workflows/cd-rust-cua-driver.yml`. It builds every artifact, verifies the [desktop evidence](#automatic-release-gate) or runs all suites on the tag, and verifies the candidate signatures.
 3. `release` publishes the draft only after all of those pass.
 4. The published assets are verified again. Only then does `advance-installer-version` bake the new version into the installers on `main`.
@@ -477,21 +491,22 @@ Use this runbook when the canary issue opens, or when users report that default 
 ## Cua Driver desktop E2E
 
 The [release gate](../../.github/workflows/e2e-cua-driver-release-gate.yml) reports
-`E2E gate / result` on every PR. By default it defers desktop checks to the
-merge queue. Formatting, lint, unit, build and contract checks still run on
-their usual paths.
+`E2E gate / result` on every PR. Ready PRs run affected desktop checks
+alongside the usual lint, unit, build and contract checks.
 
-- **Add `e2e-gate` to any PR**, including a draft, for shared Electron actions on Linux and Windows and the Linux background-click proof. Windows-only source changes also exercise Tauri. Same-repository PRs dispatch hosted macOS Electron, WKWebView and native checks at the PR head. Forks run Linux and Windows only.
-- **The merge queue** tests the merged tree on Linux and runs Windows native, capture and installer checks. Linux-only and Windows-only Rust implementation changes select that OS. The base selector uses the complete diff with rename detection disabled. Matching reference docs and CLI specs can accompany platform edits. Mixed or unknown scope and macOS changes keep both platforms. The Linux verification proof runs here for driver and proof changes, including proof-only changes.
-- **Full runs** cover Linux, Windows, hosted macOS and standalone browsers. Only non-certifying quick checks use faster linking.
+- **Ready PRs** test the PR merge commit on Linux and run Windows native, capture and installer checks. Linux-only and Windows-only Rust implementation changes select that OS. The base selector uses the complete diff with rename detection disabled. Matching reference docs and CLI specs can accompany platform edits. Mixed or unknown scope and macOS changes keep both platforms. Driver and proof edits also select the applicable Linux background-click proof.
+- **Add `e2e-gate`** to opt a draft or unrelated PR into shared Electron checks on both platforms and the Linux proof. On a gated PR this expands coverage while retaining the desktop checks. Windows-only source changes also exercise Tauri. Same-repository PRs dispatch hosted macOS Electron, WKWebView and native checks at the PR head. Forks run Linux and Windows only.
+- **The merge queue** verifies the successful PR run and its coverage for the exact head SHA. The queue ref identifies the PR and base. The verifier checks that the queued squash and the PR test merge have matching trees and expected parents. Missing, pending or failed PR runs block reuse. Batches, unrecognized queue shapes, older green runs without coverage records and changes that need additional lanes run the affected checks on the queued commit.
+- **Full runs** cover Linux, Windows, hosted macOS and standalone browsers. Only full runs on `main` certify releases.
 
-On hosted Windows and macOS, two jobs build the release driver and the selected
+On Linux, Windows and macOS, two jobs build the release driver and selected
 debug test binaries in parallel. The test job uses one Cargo test invocation
-with `--no-run`. Filtered Windows PRs do that work in the shared job without an
-upload. The Windows installer and migration smoke still build independently.
-Each hosted Mac stages and signs its own install, seeds permissions and checks
-the daemon SHA. The Tauri shard builds its packaged custom-protocol fixture.
-Linux native and capture use the same run's installer smoke build.
+with `--no-run`. The Linux GTK lane also runs the SDK checks in a full desktop
+run. Filtered shared-only Windows checks build in the shared job without an
+upload. Windows pairs WinUI3 with WebView2 and runs WPF separately. Installer
+regression checks run in parallel with update and migration checks. Each hosted Mac
+stages and signs its own install, seeds permissions and checks the daemon SHA.
+The Tauri shard builds its packaged custom-protocol fixture.
 
 The transfer archives expire after one day. Rerun the build jobs as well if
 a retry needs expired artifacts. Consumers check the run, commit, OS, CPU,
@@ -502,31 +517,47 @@ duplicate installer packages and visible binary copies.
 
 When CD runs standalone browsers, it builds the tests, report tool and Electron
 fixture once per OS alongside the release packages. The shards take the signed
-Windows driver and the Linux driver with `portal-input` from those x86_64
+Windows driver and the Linux driver with both portal features from those x86_64
 builds. The one-day artifacts are scoped to the workflow run, OS and checked
-out commit SHA. A missing artifact fails the gate. Standalone runs and the
-full gate on `main` build a self-contained bundle per OS.
+out commit SHA. A missing artifact fails the gate. Standalone dispatches build
+a self-contained bundle per OS.
+
+In the full E2E gate, the Windows browser tests and desktop driver build in
+parallel. Both browser shards start once those two builds finish. They verify
+the test manifest and the default-feature release driver against the producer
+attempts and SHA-256 digests. A shard retry can use a successful build from an
+earlier attempt of the same run. Rerunning the build replaces its proof.
+Linux browsers still build a separate driver with both portal features.
+The Windows installer still builds from source.
+
+On a macOS release driver cache miss, the build looks for compiler objects
+from the last two completed scheduled Driver nightlies on `main`. The backup
+expires after two days. An unavailable backup leaves the build cold. Each
+run still builds the driver from its own checkout.
 On hosted macOS, each browser attempt writes to its own file and replays the
 log when the test exits. Browser updaters can keep writing diagnostics without
 delaying the next test or mixing output with a retry.
 
 | Trigger | Size | What runs |
 | --- | --- | --- |
-| PR without `e2e-gate` | none | The gate reports success without starting desktop jobs. |
-| PR with `e2e-gate` | quick | Linux and Windows on the PR merge commit, plus hosted macOS on same-repository PR heads. |
-| Merge queue | queue | The affected desktop lanes or the Linux proof on the merged tree. |
-| Push to `main` | full | Changes to [gated paths](../../.github/scripts/cua_driver_e2e_gate_paths.py). A burst of merges keeps the newest pending run. |
+| Ready PR on [gated paths](../../.github/scripts/cua_driver_e2e_gate_paths.py) | desktop | Affected platforms and applicable Linux proof on the PR merge commit. Proof-only edits run just the proof. |
+| Draft or unrelated PR | none | The required result reports success without starting desktop jobs. |
+| PR with `e2e-gate` | quick or expanded | Both platforms and the Linux proof, plus hosted macOS on same-repository PR heads. |
+| Merge queue | verify PR | Reuse the exact head's successful checks, or run affected lanes for an unsupported merge or incomplete coverage. |
+| Matching push to `main` | full | Compare with the last full main certification. A burst of merges keeps the newest pending run, which covers earlier untested changes. |
 | Nightly at 06:00 UTC or manual dispatch | full | The scheduled run checks the head of `main`. |
 | Stable tag or rebuild | full | CD verifies the full main certification or runs every lane on the tag SHA. |
 | Nightly release | full | CD runs every lane on the nightly source SHA. |
 
 The [release metadata check](../../.github/scripts/cua_driver_release_pr_skip.py)
-can skip the queue and push runs for a verified `cua-driver-rs` Release Please
-change. The required queue and tag checks still verify certification. An incomplete diff,
+can skip the PR and queue lanes for a verified `cua-driver-rs` Release Please
+change. A push can skip the squash commit only when earlier changes are
+covered. The queue and tag checks still verify the PR parent's certification.
+An incomplete diff,
 an unexpected file, a different author or branch, an API error or `e2e-gate`
 keeps the normal checks. See [release timing and holds](../../docs/release-hold.md).
 
-A failed scheduled or post-merge full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)". The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. Rerun a flake or fix the break on `main` while the release PR waits.
+A failed scheduled or post-merge full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)". The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. Rerun a flake or fix the break on `main` before shipping the affected changes.
 
 **Retry once.** In lanes with retry enabled a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, trajectory and log are kept under `retried-attempts/` in the lane artifact. Windows standalone browser failures remain fatal. This lane records video on a GitHub rerun of the job and schedules no extra tests.
 

@@ -10,9 +10,10 @@ those remain owned by each component workflow.
 
 Every package below gets a Release Please release PR, a generated
 `CHANGELOG.md`, an immutable `<component>-v<version>` tag, and a GitHub
-release whose body credits contributors. Release Please only prepares the PR,
-changelog, tag and draft release; each package's own CD workflow (started by
-the tag push) still builds and publishes.
+release whose body credits contributors. Release Please prepares the PR and
+changelog. For Driver the release App tags the merged PR's original head and
+creates its draft there. The squash merge syncs release files onto `main`.
+Each package's own CD workflow builds and publishes on the tag push.
 
 The release body is the same one Cua Driver and Lume use:
 `release_attribution.py collect` builds a pull-request-first manifest of the
@@ -41,7 +42,6 @@ for a missing citation.
 | cua SDK and `cua` CLI | `libs/cua` | `cua-sdk-v*` | `cd-cua-sdk.yml` |
 | cua-spacesd | `libs/cua-spacesd` | `cua-spacesd-v*` | `cd-cua-spacesd.yml` |
 | cua-sandbox (PyPI) | `libs/python/cua-sandbox` | `sandbox-v*` | publish the draft; `cd-py-sandbox.yml` |
-| cua-agent (PyPI) | `libs/python/agent` | `agent-v*` | none: deprecated, its CD workflow was removed (CUA-3571) |
 | cua-core (PyPI) | `libs/python/core` | `core-v*` | none: deprecated, its CD workflow was removed (CUA-3571) |
 | cua-bench (PyPI) | `libs/cua-bench` | `bench-v*` | `cd-py-bench.yml` |
 | cua-bench-ui (PyPI) | `libs/python/bench-ui` | `bench-ui-v*` | none: deprecated, its CD workflow was removed (CUA-3571) |
@@ -49,7 +49,6 @@ for a missing citation.
 | cua-sandbox-apps (PyPI) | `libs/python/cua-sandbox-apps` | `sandbox-apps-v*` | `cd-py-sandbox-apps.yml` |
 | @trycua/core (npm) | `libs/typescript/core` | `npm-core-v*` | `cd-ts-core.yml` |
 | @trycua/playground (npm) | `libs/typescript/playground` | `npm-playground-v*` | `cd-ts-playground.yml` |
-| cuabot (npm) | `libs/cuabot` | `cuabot-v*` | `cd-ts-cuabot.yml` |
 
 The PyPI and npm packages above moved off the legacy bump2version workflow with
 their tag formats and versions unchanged. Their CD workflows publish through
@@ -78,8 +77,8 @@ force a bump, run **Release: Prepare component releases** with the component
 and bump type. Cua Sandbox's draft is published by hand, which starts its PyPI
 workflow; the others publish themselves.
 
-Not on Release Please: the Docker images (`docker-*-v*`, still on
-**Legacy packages: Bump Version**, with no GitHub release pages), `cua-fleet`
+Not on Release Please: the Docker images (`docker-*-v*`, retired, with no
+release workflow and no GitHub release pages), `cua-fleet`
 (Fleets is shut down), the OS images (`linux-image-v*`,
 `omarchy-image-v*` and the image pipelines' own date versions), and the
 `cua-install-latest`/`cua-spaces-latest` rolling feeds.
@@ -127,8 +126,8 @@ complete ledgers. The workflow emits a deterministic archive, SPDX SBOM, signed
 catalog, redacted provenance, and checksums as retained CI artifacts; only the
 release workflow publishes them.
 
-Candidate catalogs use the same Ed25519 envelope consumed by Cua Driver's
-extension manager: `{ "payload": <compact catalog payload>,
+Candidate catalogs use the same Ed25519 envelope that
+`cua-driver perception install` verifies: `{ "payload": <compact catalog payload>,
 "signature_algorithm": "ed25519", "signature": <base64> }`. The active public
 key and rotation window are recorded in `cua-perception/trust-root.json`; the
 matching private key is never generated,

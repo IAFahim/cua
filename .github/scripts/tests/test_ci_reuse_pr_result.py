@@ -213,7 +213,7 @@ def test_parse_mode():
 
 
 def test_a_new_toolchain_since_the_pr_run_reuses_nothing():
-    # dtolnay/rust-toolchain@stable moved between the PR run and the merge.
+    # The stable Rust toolchain moved between the PR run and the merge.
     reused, flags, why, *_ = decide(fp=OTHER_FP, subsets={"s": ["Generated contract and SDK bindings"]})
     assert reused == [] and flags == {"s": False}
     assert "runner image or a floating tool version changed" in why
@@ -325,11 +325,12 @@ def test_newest_matching_runs_all_contribute():
 
 
 def test_remaining_legs():
-    reused = ["fmt, clippy, test (ubuntu-latest)", "relay e2e (docker)"]
+    reused = ["fmt, test (ubuntu-latest)", "clippy (windows-latest)"]
     legs = ["ubuntu-latest", "macos-26", "windows-latest"]
-    assert reuse.remaining_legs(legs, "fmt, clippy, test ({os})", reused) == ["macos-26", "windows-latest"]
+    assert reuse.remaining_legs(legs, "fmt, test ({os})", reused) == ["macos-26", "windows-latest"]
+    assert reuse.remaining_legs(legs, "clippy ({os})", reused) == ["ubuntu-latest", "macos-26"]
     assert reuse.remaining_legs(legs, "other ({os})", reused) == legs
-    assert reuse.remaining_legs(["ubuntu-latest"], "fmt, clippy, test ({os})", reused) == []
+    assert reuse.remaining_legs(["ubuntu-latest"], "fmt, test ({os})", reused) == []
 
 
 def test_cli_writes_outputs_and_legs(tmp_path, monkeypatch, capsys):
@@ -353,6 +354,24 @@ def test_cli_writes_outputs_and_legs(tmp_path, monkeypatch, capsys):
 
 def load(name):
     return yaml.safe_load((WORKFLOWS / name).read_text())
+
+
+def test_spacesd_reuses_test_and_clippy_independently_for_each_scoped_os():
+    jobs = load("ci-cua-spacesd.yml")["jobs"]
+    changes = jobs["changes"]
+    for name in ("test", "clippy"):
+        job = jobs[name]
+        output = f"legs_{name}"
+        step = next(s for s in changes["steps"] if s.get("id") == output)
+        template = job["name"].replace("${{ matrix.os }}", "{os}")
+        assert f'--template "{template}" --output legs' in step["run"]
+        assert step["env"]["LEGS"] == "${{ steps.scope.outputs.matrix }}"
+        assert changes["outputs"][output] == "${{ steps." + output + ".outputs.legs || steps.scope.outputs.matrix }}"
+        assert f"needs.changes.outputs.{output} != '[]'" in job["if"]
+        assert job["strategy"]["matrix"]["os"] == "${{ fromJSON(needs.changes.outputs." + output + ") }}"
+        assert job["runs-on"] == "${{ matrix.os }}"
+        assert job["needs"] == ["quick", "changes"]
+        assert name in jobs["result"]["needs"]
 
 
 def job_names(workflow, expand_os=()):
@@ -459,7 +478,7 @@ def test_floating_inputs_are_fingerprinted(filename):
     assert flags == FLOATING[filename]
     assert flags <= set(reuse.FLOATS)
     # Anything the workflow installs from a moving spec has to be in the list.
-    if "dtolnay/rust-toolchain@stable" in text:
+    if "toolchain: stable" in text:
         assert "rust-stable" in flags
     if 'node-version: "22"' in text:
         assert "node-22" in flags

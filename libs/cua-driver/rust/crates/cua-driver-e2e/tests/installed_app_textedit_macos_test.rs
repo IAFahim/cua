@@ -423,13 +423,14 @@ fn foreground_window_hotkey_selects_all_behind_another_app() {
             &format!("held the seed {seed:?}"),
         );
 
+        ensure_frontmost(TEXTEDIT_BUNDLE);
         ensure_frontmost(FINDER_BUNDLE);
         driver.start_behavior_recording();
         let hotkey = driver.call(
-            "hotkey",
+            "press_key",
             serde_json::json!({
                 "pid": document.pid, "window_id": document.window_id,
-                "keys": ["cmd", "a"], "delivery_mode": "foreground"
+                "key": "a", "modifiers": ["cmd"], "delivery_mode": "foreground"
             }),
         );
         assert!(
@@ -510,10 +511,10 @@ fn foreground_window_hotkey_reaches_an_unfocused_sibling_of_the_frontmost_app() 
         open_sibling_document(&unique_marker("sibling"));
         driver.start_behavior_recording();
         let hotkey = driver.call(
-            "hotkey",
+            "press_key",
             serde_json::json!({
                 "pid": document.pid, "window_id": document.window_id,
-                "keys": ["cmd", "a"], "delivery_mode": "foreground"
+                "key": "a", "modifiers": ["cmd"], "delivery_mode": "foreground"
             }),
         );
         assert!(

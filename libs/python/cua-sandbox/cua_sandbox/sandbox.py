@@ -48,6 +48,7 @@ import asyncio
 import logging
 import os
 import random
+import secrets
 import time
 import warnings
 from contextlib import asynccontextmanager
@@ -79,6 +80,7 @@ except ImportError:
 
 from cua_sandbox import _placement, _refs
 from cua_sandbox._ended import CloudEnded
+from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._refs import AmbiguousSandbox  # noqa: F401 - re-exported
 from cua_sandbox._sdk import (  # noqa: F401 - InvalidPlacement is re-exported
     ENV_SERVICE,
@@ -87,6 +89,7 @@ from cua_sandbox._sdk import (  # noqa: F401 - InvalidPlacement is re-exported
     SpacesdNotAvailable,
     Unsupported,
 )
+from cua_sandbox._teardown import run_all
 from cua_sandbox.image import Image, ImageInfo
 from cua_sandbox.interfaces import (
     Apps,
@@ -147,12 +150,22 @@ def _overlay_specs(overlay: Any) -> list:
 
 async def _with_overlays(sandbox: "Sandbox", overlay: Any) -> "Sandbox":
     """Applies ``overlay`` to a new sandbox; deletes it if that fails (a
-    sandbox that cannot run the build under test is not returned)."""
+    sandbox that cannot run the build under test is not returned). One that was
+    there before is kept."""
     if not overlay:
         return sandbox
     try:
         await sandbox.overlay(overlay)
     except BaseException:
+        if getattr(getattr(sandbox, "_runtime_info", None), "preexisting", False):
+            try:
+                await sandbox.disconnect()
+            except Exception:  # noqa: BLE001 - the overlay error is the one to raise
+                logger.warning("could not disconnect from sandbox %r", sandbox.name)
+            raise
+        # Nobody gets this sandbox. destroy() only stops a persistent one, which
+        # would keep its name and its disk.
+        sandbox._ephemeral = True
         try:
             await sandbox.destroy()
         except Exception:  # noqa: BLE001 - the overlay error is the one to raise
@@ -399,27 +412,82 @@ class _ConnectResult:
             await self._instance.disconnect()
 
 
+def _is_cua_sandbox_container(name: str, labels: dict) -> bool:
+    """Whether a container's labels say this cua home created it as the
+    sandbox ``name``.
+
+    Every release labels its sandboxes ``cua.sandbox=true`` and
+    ``cua.sandbox.name=<name>``. The SDK (cua-vmm) adds ``ai.cua.kind``, which
+    tells sandboxes from build containers and sidecars, and ``ai.cua.home``.
+    """
+    from cua_sandbox._paths import home_tag
+
+    return (
+        labels.get("cua.sandbox") == "true"
+        # Claiming a warm-pool member renames its container; labels stay.
+        and (labels.get("cua.sandbox.name") == name or "ai.cua.pool" in labels)
+        and labels.get("ai.cua.kind", "sandbox") == "sandbox"
+        and "cua.sandbox.sidecar-of" not in labels
+        and labels.get("ai.cua.home", home_tag()) == home_tag()
+    )
+
+
 def _remove_orphan_container(name: str) -> bool:
     """Remove a container left behind by a launch that never wrote state.
 
     A local launch that times out during the readiness probe leaves a running
     container and no state file, which put it beyond the reach of
-    ``Sandbox.delete``. Returns whether a container was actually removed.
+    ``Sandbox.delete``. Returns whether a container was actually removed, and
+    raises ``ValueError`` when ``name`` is a container cua did not create.
     """
+    import json
     import subprocess
 
     try:
-        exists = subprocess.run(
-            ["docker", "inspect", "--type", "container", name],
-            capture_output=True,
+        found = subprocess.run(
+            ["docker", "inspect", "--type", "container", name], capture_output=True, text=True
         )
-        if exists.returncode != 0:
-            return False
-        removed = subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-        return removed.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        # Docker missing or unusable — no orphan we can claim to have removed.
+        # Docker missing or unusable: no orphan we can claim to have removed.
         return False
+    if found.returncode != 0:
+        return False
+    containers = json.loads(found.stdout)
+    if not containers:
+        return False
+    container = containers[0]
+    # `docker inspect` also takes an id or an id prefix: only a name counts.
+    if container["Name"].lstrip("/") != name:
+        return False
+    if not _is_cua_sandbox_container(name, container["Config"].get("Labels") or {}):
+        raise ValueError(
+            f"Refusing to delete container {name!r}: it has no labels of a sandbox from this cua "
+            f"home. If you do want it gone, run `docker rm -f {name}`"
+        )
+    # By id, so a container that takes the name in the meantime is safe.
+    removed = subprocess.run(
+        ["docker", "rm", "-f", container["Id"]], capture_output=True, text=True
+    )
+    if removed.returncode != 0:
+        raise RuntimeError(f"docker rm failed for sandbox {name!r}: {removed.stderr.strip()}")
+    return True
+
+
+def _baremetal_qemu_arch(image: Image, arch: Optional[str] = None) -> Optional[str]:
+    """Return the normalized QEMU arch for ``QEMURuntime(mode='bare-metal')``.
+
+    Returns ``None`` for non-Linux images without an explicit override so
+    ``QEMUBaremetalRuntime`` keeps its own default (``x86_64``).
+    """
+    from cua_sandbox.runtime.compat import default_qemu_arch
+    from cua_sandbox.runtime.qemu_installer import optional_qemu_arch
+
+    explicit = optional_qemu_arch(arch) or optional_qemu_arch(getattr(image, "arch", None))
+    if explicit:
+        return explicit
+    if image.os_type == "linux":
+        return default_qemu_arch(image)
+    return None
 
 
 def _auto_runtime(
@@ -429,6 +497,7 @@ def _auto_runtime(
     memory_mb: Optional[int] = None,
     server_port: Optional[int] = None,
     engine: Optional[str] = None,
+    arch: Optional[str] = None,
 ) -> "Runtime":
     """Pick a runtime automatically based on image.os_type and image.kind.
 
@@ -438,7 +507,7 @@ def _auto_runtime(
     (``runtime="qemu"``/``"lume"``/``"gvisor"``/``"runc"``) picks the adapter
     for it.
     """
-    rt = _pick_runtime(image, cpu=cpu, memory_mb=memory_mb, engine=engine)
+    rt = _pick_runtime(image, cpu=cpu, memory_mb=memory_mb, engine=engine, arch=arch)
     if server_port is not None:
         # NativeRuntime (and the QEMU wrappers that delegate to it) read it.
         rt.server_port = server_port
@@ -451,6 +520,7 @@ def _pick_runtime(
     cpu: Optional[int] = None,
     memory_mb: Optional[int] = None,
     engine: Optional[str] = None,
+    arch: Optional[str] = None,
 ) -> "Runtime":
     import platform as _plat
 
@@ -460,6 +530,15 @@ def _pick_runtime(
     if memory_mb is not None:
         shape["memory_mb"] = memory_mb
         vm_shape["memory_mb"] = memory_mb
+
+    def _baremetal_qemu() -> "Runtime":
+        from cua_sandbox.runtime.qemu import QEMURuntime
+
+        kwargs = dict(vm_shape)
+        resolved_arch = _baremetal_qemu_arch(image, arch=arch)
+        if resolved_arch is not None:
+            kwargs["arch"] = resolved_arch
+        return QEMURuntime(mode="bare-metal", **kwargs)
 
     if image.kind is None:
         raise ValueError(
@@ -474,9 +553,7 @@ def _pick_runtime(
 
         return LumeRuntime(**shape)
     if engine == "qemu":
-        from cua_sandbox.runtime.qemu import QEMURuntime
-
-        return QEMURuntime(mode="bare-metal", **vm_shape)
+        return _baremetal_qemu()
 
     if image.kind == "container":
         from cua_sandbox.runtime.docker import DockerRuntime
@@ -504,30 +581,31 @@ def _pick_runtime(
 
     # If image has a disk path (from_file), use bare-metal QEMU
     if image._disk_path:
-        from cua_sandbox.runtime.qemu import QEMURuntime
-
-        return QEMURuntime(mode="bare-metal", **vm_shape)
+        return _baremetal_qemu()
 
     # Linux VM or Windows VM → prefer Docker-wrapped QEMU; fall back to bare-metal
-    from cua_sandbox.runtime.qemu import QEMURuntime
-
     if image.os_type == "linux":
         # A Linux VM boots the pinned containerDisk under bare-metal QEMU.
         # Docker-wrapped QEMU cannot reach that path at all: resolve_image()
         # hands it the XFCE *container* image, so asking for a VM used to
         # quietly get you a container.
-        from cua_sandbox.runtime.compat import _has_qemu
+        from cua_sandbox.runtime.compat import _has_qemu_for
 
-        if not _has_qemu():
+        target_arch = _baremetal_qemu_arch(image, arch=arch) or "x86_64"
+        if not _has_qemu_for(target_arch):
+            apt_pkg = "qemu-system-arm" if target_arch == "aarch64" else "qemu-system-x86"
+            dnf_pkg = "qemu-system-aarch64" if target_arch == "aarch64" else "qemu-system-x86"
             raise RuntimeError(
                 "Image.linux() is a VM and needs QEMU, which was not found on "
-                "this host. Install it:\n"
-                "  Debian/Ubuntu:  sudo apt install qemu-system-x86\n"
-                "  Fedora/RHEL:    sudo dnf install qemu-system-x86\n"
+                f"this host (qemu-system-{target_arch}). Install it:\n"
+                f"  Debian/Ubuntu:  sudo apt install {apt_pkg}\n"
+                f"  Fedora/RHEL:    sudo dnf install {dnf_pkg}\n"
                 "  macOS:          brew install qemu\n"
                 "Or pass an explicit runtime= if you want a different one."
             )
-        return QEMURuntime(mode="bare-metal", **vm_shape)
+        return _baremetal_qemu()
+
+    from cua_sandbox.runtime.qemu import QEMURuntime
 
     if image.os_type == "windows":
         # Windows bare-metal QEMU works on any host with qemu-system-x86_64
@@ -535,7 +613,7 @@ def _pick_runtime(
             from cua_sandbox.runtime.docker import _has_docker
 
             if not _has_docker():
-                return QEMURuntime(mode="bare-metal", **vm_shape)
+                return _baremetal_qemu()
         except Exception:
             pass
 
@@ -596,6 +674,14 @@ def _record_sandbox_create(
     if sb._runtime is not None:
         props["runtime_type"] = _telemetry_runtime_label(sb._runtime)
     record_event("sandbox_create", props)
+
+
+async def _release(runtime: Any, name: str, *, ephemeral: bool) -> None:
+    """Delete an ephemeral sandbox, or stop a persistent one."""
+    if ephemeral and hasattr(runtime, "delete"):
+        await runtime.delete(name)
+    else:
+        await runtime.stop(name)
 
 
 class Sandbox:
@@ -682,8 +768,7 @@ class Sandbox:
 
     async def disconnect(self) -> None:
         """Drop the transport connection. The sandbox keeps running."""
-        await self.driver.close()
-        await self._transport.disconnect()
+        await run_all([self.driver.close, self._transport.disconnect])
 
     @property
     def exposed_ports(self) -> dict:
@@ -838,21 +923,24 @@ class Sandbox:
         """Disconnect and permanently delete the sandbox (VM/container)."""
         if self.telemetry_enabled and _TELEMETRY_AVAILABLE and is_telemetry_enabled():
             record_event("sandbox_destroy", {"ephemeral": self._ephemeral})
-        # Run each cleanup step independently so a failure in one
-        # (e.g. disconnect timeout) doesn't prevent the VM from being deleted.
-        try:
-            await self.disconnect()
-        except Exception:
-            logger.warning("Failed to disconnect transport for sandbox %r", self.name)
-        if self._runtime and self._runtime_info:
+
+        async def disconnect() -> None:
+            try:
+                await self.disconnect()
+            except Exception:
+                logger.warning("Failed to disconnect transport for sandbox %r", self.name)
+
+        async def release() -> None:
+            if not (self._runtime and self._runtime_info):
+                return
             vm_name = self._runtime_info.name or self.name or "cua-sandbox"
             try:
-                if self._ephemeral and hasattr(self._runtime, "delete"):
-                    await self._runtime.delete(vm_name)
-                else:
-                    await self._runtime.stop(vm_name)
+                await _release(self._runtime, vm_name, ephemeral=bool(self._ephemeral))
             except Exception:
                 logger.warning("Failed to stop/delete runtime for sandbox %r", self.name)
+
+        # A disconnect that fails, times out or is cancelled must not leave the VM behind.
+        await run_all([disconnect, release])
 
     async def screenshot(
         self, text: Optional[str] = None, format: str = "png", quality: int = 95
@@ -1035,6 +1123,11 @@ class Sandbox:
         3211 is used by the interfaces when the image has it).
         """
         validate_server_port(server_port)
+        # Before a pool or a provider reads the size.
+        if memory is not None:
+            if memory_mb is not None:
+                raise ValueError("pass memory= or memory_mb=, not both")
+            memory_mb = parse_memory(memory)
         # A pool of this machine: the sandbox gets its image and size and
         # takes one of its ready sandboxes.
         local_pool = await _sandbox_pool(pool, on=on, local=local)
@@ -1056,10 +1149,6 @@ class Sandbox:
         # The engine (a string) and a legacy local Runtime object.
         engine, runtime = place.runtime, place.legacy_runtime
         network = check_network(network)
-        if memory is not None:
-            if memory_mb is not None:
-                raise ValueError("pass memory= or memory_mb=, not both")
-            memory_mb = parse_memory(memory)
         wait = probes(wait_for)
         services = check_services(services, wait)
 
@@ -1197,6 +1286,11 @@ class Sandbox:
         ``env``, ``services``, ``wait_for``, ``memory`` and ``network``
         options as :meth:`create`.
         """
+        # Before a pool or a provider reads the size.
+        if memory is not None:
+            if memory_mb is not None:
+                raise ValueError("pass memory= or memory_mb=, not both")
+            memory_mb = parse_memory(memory)
         # A pool of this machine: the sandbox gets its image and size and
         # takes one of its ready sandboxes.
         local_pool = await _sandbox_pool(pool, on=on, local=local)
@@ -1218,10 +1312,6 @@ class Sandbox:
         # The engine (a string) and a legacy local Runtime object.
         engine, runtime = place.runtime, place.legacy_runtime
         network = check_network(network)
-        if memory is not None:
-            if memory_mb is not None:
-                raise ValueError("pass memory= or memory_mb=, not both")
-            memory_mb = parse_memory(memory)
         wait = probes(wait_for)
         services = check_services(services, wait)
 
@@ -1328,7 +1418,11 @@ class Sandbox:
         results: list[SandboxInfo] = []
         seen: set[str] = set()
         for record in sdk_records:
-            state = sandbox_state.load(record.name) or {}
+            try:
+                state = sandbox_state.load(record.name) or {}
+            except ValueError:
+                # Not a name cua gives out, so there is no record of it.
+                state = {}
             host = state.get("host")
             api_port = state.get("api_port")
             results.append(
@@ -1459,10 +1553,7 @@ class Sandbox:
         elif runtime_type == "qemu-baremetal":
             from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
 
-            rt = QEMUBaremetalRuntime(use_sdk=False)
-            if state:
-                rt.qmp_port = state.get("qmp_port", rt.qmp_port)
-            await rt.suspend(name)
+            await QEMUBaremetalRuntime(use_sdk=False).suspend(name)
         else:
             raise ValueError(f"Cannot suspend sandbox '{name}': unknown runtime '{runtime_type}'")
 
@@ -1514,19 +1605,25 @@ class Sandbox:
             return sb
         if runtime_type == "qemu-baremetal":
             from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
+            from cua_sandbox.runtime.qemu_installer import optional_qemu_arch
 
             image = Image.from_dict(state["image"])
+            # State files without an arch predate aarch64 guests: their snapshots
+            # are x86_64 and load under no other QEMU.
+            arch = optional_qemu_arch(state.get("arch")) or "x86_64"
             rt = QEMUBaremetalRuntime(
                 api_port=state.get("api_port", 8000),
                 vnc_display=state.get("vnc_display", 0),
                 memory_mb=state.get("memory_mb", 4096),
                 cpu_count=state.get("cpu_count", 2),
-                arch=state.get("arch", "x86_64"),
+                arch=arch,
                 qmp_port=state.get("qmp_port", 4444),
                 use_sdk=False,
             )
             rt_info = await rt.resume(image, name)
-            transport = _env_transport(rt_info, environment=state.get("os_type"))
+            transport = _vm_transport(rt_info) or _env_transport(
+                rt_info, environment=state.get("os_type")
+            )
             sb = cls(transport, name=name, _ephemeral=False)
             await sb._connect()
             return sb
@@ -1579,10 +1676,19 @@ class Sandbox:
     @classmethod
     async def _delete_local(cls, name: str) -> None:
         from cua_sandbox import sandbox_state
+        from cua_sandbox.runtime import hyperv, tart
         from cua_sandbox.runtime.native import is_native_state
 
+        validate_sandbox_name(name)
         state = sandbox_state.load(name)
         runtime_type = state.get("runtime_type") if state else None
+        if runtime_type is None:
+            # Ephemeral sandboxes have no state file; these runtimes keep
+            # their own ownership records, which outlive a crash.
+            if tart.owner_record(name):
+                runtime_type = "tart"
+            elif hyperv.owner_record(name):
+                runtime_type = "hyperv"
         if is_native_state(state) or runtime_type in ("docker", "qemu-docker", "lume"):
             from cua_sandbox._sdk import local_runtime
 
@@ -1593,10 +1699,18 @@ class Sandbox:
 
             await QEMUBaremetalRuntime(use_sdk=False).stop(name)  # stop() deletes the state file
             return
+        elif runtime_type == "qemu-wsl2":
+            from cua_sandbox.runtime.qemu import QEMUWSL2Runtime
+
+            await QEMUWSL2Runtime().stop(name)
         elif runtime_type == "androidemulator":
             from cua_sandbox.runtime.android_emulator import AndroidEmulatorRuntime
 
             await AndroidEmulatorRuntime().stop(name)
+        elif runtime_type == "tart":
+            await tart.TartRuntime().remove(name)
+        elif runtime_type == "hyperv":
+            await hyperv.HyperVRuntime().stop(name)
         elif runtime_type is not None:
             raise ValueError(f"Cannot delete sandbox '{name}': unknown runtime '{runtime_type}'")
         elif not _remove_orphan_container(name):
@@ -1651,7 +1765,6 @@ class Sandbox:
         if ephemeral is None:
             ephemeral = bool(image)
 
-        rt_info = None
         if image and image.kind is None and local:
             # The one resolver (native cua_image): short refs are docker.io,
             # containerDisks run on QEMU, rootfs images as containers.
@@ -1684,7 +1797,7 @@ class Sandbox:
                     f"No local sandbox named '{name}' found. "
                     f"Check ~/.cua/sandboxes/ or create it with Sandbox.create()."
                 )
-            if state.get("os_type") == "android":
+            if state.get("os_type") == "android" and not state.get("qmp_port"):
                 grpc_port = state.get("grpc_port")
                 adb_serial = state.get("adb_serial") or f"emulator-{state['api_port'] - 1}"
                 sdk_root = state.get("sdk_root")
@@ -1722,7 +1835,7 @@ class Sandbox:
                 image, cpu=cpu, memory_mb=memory_mb, server_port=server_port, engine=engine
             )
         if image and runtime:
-            sb_name = name or _random_name()
+            sb_name = validate_sandbox_name(_random_name() if name is None else name)
             # Forward the sizing knobs the caller gave Sandbox.create/ephemeral so a
             # local VM honours cpu= and memory_mb=.
             start_opts: dict = {}
@@ -1773,84 +1886,131 @@ class Sandbox:
                 # gets the runtime's 900 s default whatever time_to_start says.
                 start_opts["ready_timeout"] = float(time_to_start)
             rt_info = await runtime.start(image, sb_name, ephemeral=bool(ephemeral), **start_opts)
-            if rt_info.environment == "android" and not rt_info.qmp_port:
-                if rt_info.grpc_port:
-                    from cua_sandbox.transport.grpc_emulator import (
-                        GRPCEmulatorTransport,
-                    )
-
-                    adb_serial = f"emulator-{rt_info.api_port - 1}"
-                    sdk_root = None
-                    if hasattr(runtime, "_sdk") and runtime._sdk:
-                        sdk_root = str(runtime._sdk)
-                    transport = GRPCEmulatorTransport(
-                        host=rt_info.host,
-                        grpc_port=rt_info.grpc_port,
-                        serial=adb_serial,
-                        sdk_root=sdk_root,
-                    )
-                else:
-                    from cua_sandbox.transport.adb import ADBTransport
-
-                    adb_serial = f"emulator-{rt_info.api_port - 1}"
-                    sdk_root = None
-                    if hasattr(runtime, "_sdk") and runtime._sdk:
-                        sdk_root = str(runtime._sdk)
-                    transport = ADBTransport(serial=adb_serial, sdk_root=sdk_root)
-            elif rt_info.agent_type == "osworld":
-                from cua_sandbox.transport.osworld import OSWorldTransport
-
-                transport = OSWorldTransport(
-                    f"http://{rt_info.host}:{rt_info.api_port}",
+            # Nobody can reach the sandbox until this returns, so an ephemeral one that
+            # fails here has to be deleted here. A persistent one is on record and
+            # stays for Sandbox.delete().
+            try:
+                sb = await cls._attach(
+                    image,
+                    runtime,
+                    rt_info,
+                    name=sb_name,
+                    ephemeral=bool(ephemeral),
+                    token=token,
+                    telemetry_enabled=telemetry_enabled,
                 )
-            elif rt_info.vnc_port and rt_info.ssh_port:
-                from cua_sandbox.transport.vncssh import VNCSSHTransport
+            except BaseException:
+                if ephemeral:
+                    try:
+                        await _release(runtime, rt_info.name or sb_name, ephemeral=True)
+                    except Exception as error:  # noqa: BLE001 - keep the first error
+                        logger.warning("Failed to delete sandbox %r: %s", sb_name, error)
+                raise
+            _record_sandbox_create(
+                sb, image=image, local=local, ephemeral=bool(ephemeral), t_start=_t_start
+            )
+            return sb
+        if ws_url:
+            raise ValueError(
+                "ws_url= spoke the computer-server WebSocket protocol, which was removed. "
+                "Connect to the sandbox's cua-spacesd instead: "
+                "Sandbox.connect(url='http://host:3211', token=...)"
+            )
+        raise ValueError("a sandbox needs an image, a name or a url")
 
-                await runtime.is_ready(rt_info)
-                transport = VNCSSHTransport(
-                    ssh_host=rt_info.host,
-                    ssh_port=rt_info.ssh_port,
-                    ssh_username=rt_info.ssh_username or "admin",
-                    ssh_password=rt_info.ssh_password or "admin",
-                    vnc_host=rt_info.vnc_host or rt_info.host,
-                    vnc_port=rt_info.vnc_port,
-                    vnc_password=rt_info.vnc_password,
-                    environment=rt_info.environment or image.os_type,
+    @classmethod
+    async def _attach(
+        cls,
+        image: Image,
+        runtime: "Runtime",
+        rt_info: "RuntimeInfo",
+        *,
+        name: str,
+        ephemeral: bool,
+        token: Optional[str],
+        telemetry_enabled: bool,
+    ) -> "Sandbox":
+        """Record what ``runtime`` has just started and connect to it."""
+        transport: Transport
+        if rt_info.environment == "android" and not rt_info.qmp_port:
+            if rt_info.grpc_port:
+                from cua_sandbox.transport.grpc_emulator import (
+                    GRPCEmulatorTransport,
                 )
-            elif rt_info.native is None and not rt_info.api_port and rt_info.vnc_port:
-                # VNC-only: a VM with no guest agent port at all.
-                from cua_sandbox.transport.vnc import VNCTransport
 
-                transport = VNCTransport(
+                adb_serial = f"emulator-{rt_info.api_port - 1}"
+                sdk_root = None
+                if hasattr(runtime, "_sdk") and runtime._sdk:
+                    sdk_root = str(runtime._sdk)
+                transport = GRPCEmulatorTransport(
                     host=rt_info.host,
-                    port=rt_info.vnc_port,
-                    environment=rt_info.environment or image.os_type,
-                )
-            elif rt_info.native is None and rt_info.qmp_port and rt_info.environment:
-                # QMP-driven VM (use_qmp_transport / Android-x86): agentless.
-                from cua_sandbox.transport.qmp import QMPTransport
-
-                transport = QMPTransport(
-                    qmp_host=rt_info.host,
-                    qmp_port=rt_info.qmp_port,
-                    environment=rt_info.environment or image.os_type,
+                    grpc_port=rt_info.grpc_port,
+                    serial=adb_serial,
+                    sdk_root=sdk_root,
                 )
             else:
-                # cua-spacesd when the image has it; QMP/VNC otherwise.
-                transport = _env_transport(
-                    rt_info, environment=rt_info.environment or image.os_type, token=token
-                )
+                from cua_sandbox.transport.adb import ADBTransport
+
+                adb_serial = f"emulator-{rt_info.api_port - 1}"
+                sdk_root = None
+                if hasattr(runtime, "_sdk") and runtime._sdk:
+                    sdk_root = str(runtime._sdk)
+                transport = ADBTransport(serial=adb_serial, sdk_root=sdk_root)
+        elif rt_info.agent_type == "osworld":
+            from cua_sandbox.transport.osworld import OSWorldTransport
+
+            transport = OSWorldTransport(
+                f"http://{rt_info.host}:{rt_info.api_port}",
+            )
+        elif rt_info.vnc_port and rt_info.ssh_port:
+            from cua_sandbox.transport.vncssh import VNCSSHTransport
+
+            await runtime.is_ready(rt_info)
+            transport = VNCSSHTransport(
+                ssh_host=rt_info.host,
+                ssh_port=rt_info.ssh_port,
+                ssh_username=rt_info.ssh_username or "admin",
+                ssh_password=rt_info.ssh_password or "admin",
+                ssh_key_filename=rt_info.ssh_key_filename,
+                ssh_host_key_file=rt_info.ssh_host_key_file,
+                vnc_host=rt_info.vnc_host or rt_info.host,
+                vnc_port=rt_info.vnc_port,
+                vnc_password=rt_info.vnc_password,
+                environment=rt_info.environment or image.os_type,
+            )
+        elif rt_info.native is None and not rt_info.api_port and rt_info.vnc_port:
+            # VNC-only: a VM with no guest agent port at all.
+            from cua_sandbox.transport.vnc import VNCTransport
+
+            transport = VNCTransport(
+                host=rt_info.vnc_host or rt_info.host,
+                port=rt_info.vnc_port,
+                password=rt_info.vnc_password,
+                environment=rt_info.environment or image.os_type,
+            )
+        elif rt_info.native is None and rt_info.qmp_port and rt_info.environment:
+            # QMP-driven VM (use_qmp_transport / Android-x86): agentless.
+            from cua_sandbox.transport.qmp import QMPTransport
+
+            transport = QMPTransport(
+                qmp_host=rt_info.host,
+                qmp_port=rt_info.qmp_port,
+                environment=rt_info.environment or image.os_type,
+            )
         else:
-            if ws_url:
-                raise ValueError(
-                    "ws_url= spoke the computer-server WebSocket protocol, which was removed. "
-                    "Connect to the sandbox's cua-spacesd instead: "
-                    "Sandbox.connect(url='http://host:3211', token=...)"
-                )
-            raise ValueError("a sandbox needs an image, a name or a url")
+            # cua-spacesd when the image has it; QMP/VNC otherwise.
+            transport = _env_transport(
+                rt_info, environment=rt_info.environment or image.os_type, token=token
+            )
         # Write persistent state for local (non-ephemeral) sandboxes. Runtimes
-        # on the cua SDK persisted it themselves, in the same format.
-        if not ephemeral and rt_info and rt_info.native is None:
+        # on the cua SDK persisted it themselves, in the same format, and so did
+        # bare-metal QEMU: replacing its file would lose the disk and the machine
+        # that resume() needs.
+        if (
+            not ephemeral
+            and rt_info.native is None
+            and not getattr(runtime, "_persists_state", False)
+        ):
             from cua_sandbox import sandbox_state
 
             runtime_type = type(runtime).__name__.lower().replace("runtime", "")
@@ -1870,7 +2030,7 @@ class Sandbox:
                 if hasattr(runtime, "_sdk") and runtime._sdk:
                     _sdk_root = str(runtime._sdk)
             sandbox_state.save(
-                sb_name,
+                name,
                 runtime_type=rt_key,
                 image=image.to_dict(),
                 host=rt_info.host,
@@ -1881,10 +2041,11 @@ class Sandbox:
                 adb_serial=_adb_serial,
                 sdk_root=_sdk_root,
                 os_type=image.os_type,
+                arch=getattr(runtime, "arch", None),
                 status="running",
             )
 
-        resolved_name = (rt_info.name if rt_info else None) or name
+        resolved_name = rt_info.name or name
         sb = cls(
             transport,
             name=resolved_name,
@@ -1893,11 +2054,15 @@ class Sandbox:
             _ephemeral=ephemeral,
             _telemetry_enabled=telemetry_enabled,
         )
-        sb._image_info_fallback = getattr(image, "_resolved", None) if image else None
-        await sb._connect()
-        _record_sandbox_create(
-            sb, image=image, local=local, ephemeral=bool(ephemeral), t_start=_t_start
-        )
+        sb._image_info_fallback = getattr(image, "_resolved", None)
+        try:
+            await sb._connect()
+        except BaseException:
+            try:
+                await sb.disconnect()
+            except Exception:
+                logger.debug("Disconnecting sandbox %r failed", name, exc_info=True)
+            raise
         return sb
 
     def __repr__(self) -> str:
@@ -2113,7 +2278,8 @@ _NOUNS = [
 
 
 def _random_name() -> str:
-    return f"{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}"
+    # The words alone are 10,000 names: 100 sandboxes would often share one.
+    return f"{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}-{secrets.token_hex(4)}"
 
 
 def _fallback_transport(
@@ -2202,8 +2368,24 @@ def _env_transport(
     )
 
 
-async def _local_state_transport(name: str, state: dict) -> EnvTransport:
-    """EnvTransport for a local sandbox recorded in ``~/.cua/sandboxes``."""
+def _vm_transport(rt_info: "RuntimeInfo") -> Optional[Transport]:
+    """The transport of a VM that is not driven through cua-spacesd (an OSWorld
+    guest, or QMP when ``environment`` is set), else ``None``."""
+    if rt_info.agent_type == "osworld":
+        from cua_sandbox.transport.osworld import OSWorldTransport
+
+        return OSWorldTransport(f"http://{rt_info.host}:{rt_info.api_port}")
+    if rt_info.qmp_port and rt_info.environment:
+        from cua_sandbox.transport.qmp import QMPTransport
+
+        return QMPTransport(
+            qmp_host=rt_info.host, qmp_port=rt_info.qmp_port, environment=rt_info.environment
+        )
+    return None
+
+
+async def _local_state_transport(name: str, state: dict) -> Transport:
+    """The transport of a local sandbox recorded in ``~/.cua/sandboxes``."""
     from cua_sandbox.runtime.base import RuntimeInfo
     from cua_sandbox.runtime.native import is_native_state, runtime_info_from_state
 
@@ -2213,14 +2395,20 @@ async def _local_state_transport(name: str, state: dict) -> EnvTransport:
         handle = await local_runtime().sandboxes().connect(name)
         rt_info = runtime_info_from_state(name, state, handle=handle)
     else:
+        image = state.get("image")
+        use_qmp = state.get("os_type") == "android" or state.get("use_qmp_transport")
         rt_info = RuntimeInfo(
             host=state.get("host") or "localhost",
             api_port=int(state.get("api_port") or 0),
             vnc_port=state.get("vnc_port"),
             qmp_port=state.get("qmp_port"),
             name=name,
-            environment=state.get("os_type"),
+            environment=state.get("os_type") if use_qmp else None,
+            agent_type=image.get("agent_type") if isinstance(image, dict) else None,
         )
+        transport = _vm_transport(rt_info)
+        if transport is not None:
+            return transport
     return _env_transport(rt_info, environment=state.get("os_type"))
 
 

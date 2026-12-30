@@ -397,7 +397,7 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("CUA_RECORDER_FFMPEG") {
         return Some(PathBuf::from(path));
     }
-    cua_driver_core::video_ffmpeg::find_ffmpeg()
+    cua_driver_core::recording::video::ffmpeg::find_ffmpeg()
 }
 
 fn quiet(cmd: &mut Command) -> &mut Command {

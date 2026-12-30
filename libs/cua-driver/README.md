@@ -3,7 +3,7 @@
 Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS, Windows, and Linux apps without stealing focus.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern
-stdio profile, legacy compatibility, bundled skill resources, and HTTP limits.
+stdio profile, legacy compatibility, and bundled skill resources.
 
 ## Optional visual perception (frozen: no new work)
 
@@ -68,6 +68,26 @@ language-native MCP facade and have no `/sdk`, `/mcp`, or `/native` public
 suffix. MCP remains implemented by the `cua-driver` executable as the
 runtime-neutral agent boundary.
 
+### Embedded Wayland sessions
+
+The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK`, `UMBRIEL_SOCKET` and
+`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
+on (the default on Hyprland, GNOME, KDE, Sway, niri and the Cua compositors) and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+`XDG_RUNTIME_DIR` using the display name and the process ID serving
+`WAYLAND_DISPLAY`. An explicit socket takes precedence. Before using niri or
+Hyprland IPC, the driver verifies that the IPC socket and `WAYLAND_DISPLAY`
+belong to the same compositor process so a stale or inherited
+`HYPRLAND_INSTANCE_SIGNATURE` does not hijack another Wayland compositor. When
+listing windows, an attested niri session takes precedence over Hyprland.
+
+On Linux, `list_windows` reports an error whenever the active window-enumeration
+backend fails, including Wayland compositor IPC (such as niri, Hyprland, Sway or
+Umbriel), verified GNOME Shell or KWin helpers, Wayland foreign-toplevel
+protocols, the AT-SPI or XWayland fallback when those protocols are absent, and
+X11 (for example when `DISPLAY` is unset or unreachable). A successful response
+with `windows: []` means the backend succeeded and the desktop is empty or no
+windows matched the filters.
+
 ## Permission modes
 
 `standard` is the promptless default for normal automation. `bounded` admits
@@ -86,6 +106,9 @@ Attaching to an existing logged-in Chromium profile remains explicit:
 ```bash
 cua-driver mcp --grant existing-profile
 ```
+
+To grant it on a running standard-mode daemon instead, run
+`cua-driver grant existing-profile` in an interactive terminal and confirm.
 
 An embedding application can instead provide `DriverAuthorizationHost`, and a
 bounded runtime can declare `kind: existing_profile` in its manifest. Cua
@@ -117,16 +140,19 @@ The canonical GUI runners execute the complete Rust harness catalog:
 Linux X11/session: scripts/ci/linux/run-rust-e2e.sh
 Linux Sway:        scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux niri:        CUA_E2E_WAYLAND_SESSION=niri scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux GNOME:       CUA_E2E_WAYLAND_SESSION=gnome scripts/ci/linux/run-rust-e2e-wayland.sh
+Linux KDE:         CUA_E2E_WAYLAND_SESSION=kde scripts/ci/linux/run-rust-e2e-wayland.sh
 Linux nested:      scripts/ci/linux/run-rust-e2e-inject.sh
-Linux GNOME/KDE:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
+Linux own login:   scripts/ci/linux/run-rust-e2e-desktop.sh <gnome|kde>
 Linux real Xorg:   scripts/ci/linux/run-rust-e2e-desktop.sh xorg
 Windows:           .\scripts\ci\windows\run-rust-e2e.ps1 -RequireGui
 macOS:             scripts/ci/macos/run-rust-e2e.sh
 ```
 
-The Sway runner creates a controlled stock-wlroots session; Nix owns the Linux
-source/package gate and the optional nested `cua-compositor` session. GNOME,
-KDE, real Xorg, Windows, and macOS use an existing graphical login (Windows:
+The Wayland runner creates a controlled session: stock wlroots, niri, or a
+headless GNOME Shell or KWin. Nix owns the Linux source/package gate and the
+optional nested `cua-compositor` session. The `run-rust-e2e-desktop.sh` runner,
+Windows, and macOS use an existing graphical login (Windows:
 an interactive console or RDP session; macOS: a logged-in session with
 Accessibility and Screen Recording). See
 [`docs/test-harnesses-guide.md`](docs/test-harnesses-guide.md) and, for macOS in
@@ -186,8 +212,6 @@ Muse loads MCP servers at session startup.
 
 Contributor documentation:
 
-- `docs/cursor-themes.md` documents the default semantic cursor and custom
-  dotLottie authoring contract.
 - `docs/test-matrix.md` maps unit and canonical harness E2E suites.
 - `docs/action-support.md` is the empirical platform behavior ledger.
 - `docs/test-harnesses-guide.md` explains fixture and runner ownership.
@@ -201,9 +225,12 @@ Register the standard MCP server:
 claude mcp add --transport stdio cua-driver -- cua-driver mcp
 ```
 
-There is no standalone `screenshot` tool. Use `get_window_state` for a window
-tree plus screenshot, `get_desktop_state` for a full-display screenshot, and
-`zoom` for a cropped region.
+The default MCP tools are `apps`, `browser`, and `computer`. Use
+`cua-driver mcp --legacy-mcp` for the full registry or `cua-driver recording`
+for trajectory recording. In the full registry, `get_window_state` returns a
+window tree and screenshot. `get_desktop_state` captures the full display.
+Pass `metadata_only: "display"` or `"pointer"` to read geometry or pointer
+position without taking a screenshot.
 
 ### Text-only models
 
@@ -217,10 +244,9 @@ claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
 
 The MCP process then sends every tool that accepts `include_screenshot` a
 `false` value and replaces any image the driver still returns (for example
-from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
+from `get_desktop_state`) with a text note. Text, `snapshot_id`, and
 `element_token` values are unchanged, so the model works from the
-accessibility tree. `--text-only` cannot be combined with
-`CUA_DRIVER_MCP_ENVELOPES=1`.
+accessibility tree.
 
 If the daemon stops or restarts, the standard stdio proxy keeps the MCP
 connection open. The next tool list or tool call reconnects using the same
@@ -246,8 +272,7 @@ Directly spawning a raw `cua-driver serve` outside `CuaDriver.app` without embed
 
 The canonical skill source is `rust/Skills/cua-driver`. It is published as one
 cross-platform ClawHub skill at `@cua/driver`; the bundle includes the
-macOS, Windows, and Linux documents. Direct installs through `cua-driver skills
-install` still keep only the host OS document unless `--all-platforms` is used.
+macOS, Windows, and Linux documents.
 
 ClawHub releases have their own explicit license boundary. The repository stays
 under MIT, while every skill copy published through ClawHub is distributed

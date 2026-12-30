@@ -1,5 +1,5 @@
-# cua-driver-rs installer (Windows) — download the latest cua-driver-rs
-# release zip from GitHub Releases and wire it up via a chain of
+# Cua Driver installer (Windows) — download the latest release zip
+# from GitHub Releases and wire it up via a chain of
 # directory junctions, so future upgrades / rollbacks retarget a
 # junction instead of overwriting files. Sudo-free, no Developer Mode
 # required, no admin elevation.
@@ -163,7 +163,6 @@ $ReleaseDownloadBase = if ($env:CUA_DRIVER_RS_DOWNLOAD_BASE_URL) {
 $TagPrefix  = "cua-driver-rs-v"
 $NightlyTagPrefix = "nightly-cua-driver-rs-v"
 $BinaryName = "cua-driver.exe"
-$ThemeBinaryName = "cua-cursor-theme.exe"
 
 # Baked-version constant — advanced by the Cua Driver CD workflow only after
 # the matching GitHub release and all staged assets are public. The sentinel
@@ -176,7 +175,7 @@ $ThemeBinaryName = "cua-cursor-theme.exe"
 # where the baked line hasn't been updated yet.
 #
 # ~~~ BAKED_VERSION: auto-updated after release publication — do not edit ~~~
-$Script:CuaDriverRsBakedVersion = "0.82.1" # published-installer-version
+$Script:CuaDriverRsBakedVersion = "0.88.2" # published-installer-version
 # ~~~ END_BAKED_VERSION ~~~
 #
 # Withdrawn releases (for example, a release published without valid
@@ -187,7 +186,6 @@ $Script:CuaDriverRsBakedVersion = "0.82.1" # published-installer-version
 # ~~~ WITHDRAWN_VERSIONS: mirrors the release-state list — do not edit alone ~~~
 $Script:CuaDriverRsWithdrawnVersions = @('0.28.3') # withdrawn-installer-versions
 # ~~~ END_WITHDRAWN_VERSIONS ~~~
-$CursorThemeRequiredFrom = [version]"0.12.7"
 
 # Release integrity. Stable releases from $ChecksumsRequiredFrom on publish a
 # checksum file: SHA256SUMS, or (0.31.0, from the older release workflow)
@@ -315,7 +313,7 @@ function Get-TargetTriple {
         "Arm64" { return "aarch64-pc-windows-msvc" }
         default {
             Write-ErrorStep "unsupported Windows architecture: $arch"
-            Write-ErrorStep "  cua-driver-rs ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
+            Write-ErrorStep "  Cua Driver ships prebuilts for: x86_64 (AMD64) and arm64 (ARM64)."
             Write-ErrorStep "  Please file an issue at https://github.com/trycua/cua/issues with the output of"
             Write-ErrorStep "  'echo `$env:PROCESSOR_ARCHITECTURE'."
             exit 1
@@ -930,7 +928,7 @@ function Acquire-InstallLock {
         }
         catch [System.IO.IOException] {
             if (-not $announced) {
-                Write-Step "another cua-driver-rs install is already in progress (lock at $($Script:LockFilePath)); waiting..."
+                Write-Step "another Cua Driver install is already in progress (lock at $($Script:LockFilePath)); waiting..."
                 $announced = $true
             }
             Start-Sleep -Seconds $Script:LockPollIntervalSeconds
@@ -1638,7 +1636,7 @@ function Get-ReleaseAsset([string]$version, [string]$archLabel, [string]$destDir
 
 # ---------- Main -----------------------------------------------------------
 
-Write-Step "cua-driver-rs installer (Windows)"
+Write-Step "Cua Driver installer (Windows)"
 Write-Step "  install dir : $VisibleBinDir"
 Write-Step "  package home: $HomeDir"
 
@@ -1797,15 +1795,6 @@ if (-not $skipDownload) {
         else {
             New-Item -ItemType Directory -Force -Path $versionedDir | Out-Null
             Copy-Item -LiteralPath (Join-Path $stageDir $BinaryName) -Destination (Join-Path $versionedDir $BinaryName) -Force
-            $themeStage = Join-Path $stageDir $ThemeBinaryName
-            if (-not (Test-Path -LiteralPath $themeStage)) {
-                if ([version]$version -ge $CursorThemeRequiredFrom) {
-                    throw "release archive is missing required $ThemeBinaryName"
-                }
-                Write-WarningStep "release $version predates $ThemeBinaryName; installing without custom cursor themes"
-            } else {
-                Copy-Item -LiteralPath $themeStage -Destination (Join-Path $versionedDir $ThemeBinaryName) -Force
-            }
             Write-Step "installed $versionedDir\$BinaryName (version $version, target $target)"
             # Optional sibling: the reserved uiAccess worker
             # (cua-driver-uia.exe). It started shipping with
@@ -2018,7 +2007,7 @@ function Write-ManualPathInstructions([string]$dir) {
 }
 
 Write-Host ""
-Write-Host "cua-driver-rs $version installed."
+Write-Host "Cua Driver $version installed."
 Write-Host ""
 $shadowingDriver = Get-ShadowingDriver $VisibleBinDir
 $onPath = Test-OnUserPath $VisibleBinDir
@@ -2143,7 +2132,9 @@ function Test-CuaDriverCommand {
     try {
         $helpText = (& $Binary --help 2>&1 | Out-String)
     } catch { return $false }
-    return [bool]($helpText -match "(?m)^Subcommands:.*(: |, )$([regex]::Escape($Name))(,|\s*$)")
+    # From 0.88, `--help` lists one command per line; before, on one line.
+    $command = [regex]::Escape($Name)
+    return [bool]($helpText -match "(?m)^Subcommands:.*(: |, )$command(,|\s*$)|^  $command\s")
 }
 
 $ConnectedAgent = ''
