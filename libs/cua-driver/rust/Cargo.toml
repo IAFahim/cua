@@ -15,6 +15,7 @@ members = [
     "crates/platform-linux",
     "crates/cursor-overlay",
     "crates/cua-perception",
+    "crates/cua-human-recorder",
 ]
 
 [workspace.package]
